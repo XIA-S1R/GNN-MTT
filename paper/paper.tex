@@ -1,0 +1,641 @@
+\documentclass[lettersize,journal]{IEEEtran}
+\usepackage{amsmath,amsfonts}
+\usepackage{algorithm} 
+\usepackage{algorithmic}
+% \usepackage{algpseudocode} 
+\usepackage{array}
+\usepackage[caption=false,font=footnotesize,labelfont=rm,textfont=rm]{subfig}
+\usepackage{textcomp}
+\usepackage{stfloats}
+\usepackage{url}
+\usepackage{verbatim}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{multirow}
+\usepackage{makecell}
+\hyphenation{op-tical net-works semi-conduc-tor IEEE-Xplore}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\usepackage{balance}
+\begin{document}
+\title{Graph-Augmented Reinforcement Learning for Multi-Target Tracking in Cooperative UAV Swarm} 
+
+\author{
+    Xin~Chen,~\IEEEmembership{Student~Member,~IEEE},
+    Jingjing~Wang,~\IEEEmembership{Senior~Member,~IEEE},
+    Ye~Wang,~\IEEEmembership{Student~Member,~IEEE},
+    Ziyang~Wang,~\IEEEmembership{Member,~IEEE},
+    Xin~Zhang,~\IEEEmembership{Member,~IEEE},
+    Chunxiao~Jiang,~\IEEEmembership{Fellow,~IEEE}
+    \thanks{J.\:Wang is with School of Cyber Science and Technology, Beihang University, Beijing 100191, China, also with Key Laboratory of Space-Air-Ground Integrated Network Security, Ministry of Industry and Information Technology, and also with Hangzhou Innovation Institute, Beihang University, Hangzhou 310051, China. (e-mail: drwangjj@buaa.edu.cn).}
+    \thanks{X.\:Chen, Y.\:Wang and X.\:Zhang are with School of Cyber Science and Technology, Beihang University, Beijing 100191, China. (e-mail: sy2439105@buaa.edu.cn, yewang@buaa.edu.cn, zhangxinn@buaa.edu.cn).}
+    \thanks{Z.\:Wang is with School of Electrical Information Engineering, Beihang University, Beijing 100191, China. (e-mail: wangziyang1@buaa.edu.cn).}
+    \thanks{C.\:Jiang is with Beijing National Research Center for Information Science and Technology (BNRist), Tsinghua University, Beijing 100084, China. (e-mail: jchx@tsinghua.edu.cn).}
+    }
+\markboth{IEEE Transactions on Systems, Man, and Cybernetics: Systems}%
+{How to Use the IEEEtran \LaTeX \ Templates}
+
+\maketitle
+
+\begin{abstract}
+Multi-rotor uncrewed aerial vehicles (UAVs) equipped with cameras play a vital role in urban security. 
+Efficiently deploying them for surveillance presents a critical challenge in multi-target tracking (MTT), which requires cooperative monitoring of numerous suspicious vehicles in a dense urban environment.
+Current studies in MTT focus on enhancing the target coverage and the efficiency of data fusion, but give little attention to the decisions of when to communicate and whom to communicate with.
+To fully exploit the available communication links among UAVs, we propose a communication-efficient reinforcement learning framework to optimize the density of communication graph and improve the collaboration among UAVs in MTT scenarios.
+Specifically, we construct a graph attention network based communication graph to facilitate effective information exchange among UAVs.
+Then, we integrate the communication graph into a multi-agent reinforcement learning framework to optimize the joint decision-making of UAVs.
+Simulations indicate that the proposed method achieves superior mean episode rewards, target coverage, and detection rates compared to the reinforcement learning baselines.
+\end{abstract}
+
+\begin{IEEEkeywords}Multi-target tracking, reinforcement learning, unmanned aerial vehicles, graph neural network.
+\end{IEEEkeywords}
+
+\section{INTRODUCTION}
+U{\scshape ncrewed} aerial vehicles (UAVs) have gained significant attention in recent years for their potential applications in various fields, including surveillance, transportation, and logistics \cite{1,3}.
+In particular, multi-rotor UAVs, distinguished by their ability to hover and maneuver in confined spaces,  are increasingly being deployed in many scenarios like aerial photography, infrastructure inspection, and urban delivery services.
+Despite the advancements in battery and sensor technologies that have improved the performance of UAVs, 
+there are still significant limitations when it comes to complex missions such as multi-target tracking and area coverage.
+Therefore, recent researches have focused on the development of cooperative multi-UAV systems that can work together to achieve complex tasks more efficiently \cite{4,5,6}.
+The integration of multiple UAVs into a cooperative system can enhance their capabilities and improve overall performance.
+\par  Among the cooperative tasks mentioned above, multi-target tracking and surveillance has attracted growing global research attention owing to its critical role in maintaining urban public security.
+To effectively realize multi-target tracking and surveillance in urban environments, researchers have explored various approaches \cite{7,8}. 
+Among them, utilizing a network of cooperative multi-rotor UAVs is considered one of the key ways to achieving dynamic and efficient tracking, due to their broad field of view (FOV).
+While numerous studies have explored multi-target tracking using multi-rotor UAVs, 
+most of them focus on the fusion of collected data to improve tracking performance and ignore not only the communication process of UAVs, but also the potential performance gain by optimizing communication policy.
+\par In this paper,  we employ graph neural network to dynamically model UAV relationships and optimize their inter-communication graph in real-time.
+As illustrated in Fig. \ref{scene},  we investigated an urban scenario where multiple hovering UAVs are deployed to collaboratively track multiple ground targets.
+Each UAV is equipped with sensors and communication modules, allowing them to collect data about the targets and share it with other UAVs in the network.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=3.5in]{scene}
+  \caption{An application of multi-UAVs surveillance for logistics transportation.}
+  \label{scene}
+\end{figure}
+
+\par Reinforcement learning (RL) is a powerful tool for complex decision-making. By introducing neural networks, deep reinforcement learning (DRL) further boosts RL's capabilities by enabling automatic feature extraction from high-dimension sensory inputs \cite{9}.
+Accordingly, extensive research has explored DRL applications in multi-UAV systems, such as motion planning \cite{10}, task offloading \cite{11,tvt3}, and secure communication \cite{12,tvt2}.
+Building on notable success in DRL,  we propose a DRL framework for optimizing the communication graph among UAVs.
+Specifically, we first construct a differentiable communication graph based on the latent states representation of UAVs using a graph attention network (GAT) \cite{13}.
+Then, a multi-head self-attention network is employed to aggregate the information from neighboring UAVs defined by the communication graph.
+Finally, the aggregated observation is fed into a policy network to output the action for each UAV.
+Based on the aforementioned background, we outline the core contributions of this work below.
+\begin{enumerate}
+  \item{To enhance utilization of communication channels among UAVs, we propose a communication graph optimization framework for multi-UAV networks.
+  By leveraging a graph attention network, we prune an initially fully connected network into a directed and dynamic graph.
+  To overcome the non-differentiable nature of the discrete graph pruning process, we employ the Gumble-Softmax reparameterization trick \cite{gumble}, which enables gradient backpropagation and facilitates end-to-end training.
+  }
+  \item{We propose a two-layer algorithm to dynamically control the onboard camera's panning and zooming for each UAV. 
+  This method utilizes a self-attention mechanism to aggregate the neighboring information offered by the optimized communication graph.
+  Then, a policy network trained via  proximal policy optimization (PPO) \cite{14} is employed  to output panning or zooming actions for the onboard camera of each UAV.}
+  \item{Simulation results verify that our proposed method achieves superior target coverage performance in comparison with an RL-based approach that lacks communication capabilities.
+}
+\end{enumerate}
+\par The principal notations used in this paper are summarized as follows. $\mathbb{E}$ represents the expected value, $\mathbb{R}$ and $\mathbb{N}$ denote the field of real numbers and natural numbers, respectively.
+$\mathrm{clip}$ is the clipping function, $\mathrm{atan2}$ is the two-argument arctangent function, $\arcsin$ is the inverse sine function, and $\exp$ is the exponential function.
+$\emptyset$ is the empty set, $\setminus$ represents the set difference operator, and $\cdot$ denotes the standard multiplication.
+
+\par The remainder of this paper is structured as follows. In Section II, we begin by reviewing existing literature in multi-target tracking and communication-based reinforcement learning. Section III describes the system model adopted for this work. Susequently, we define the problem statement in Section IV and propose our target coverage algorithm in Section V. We then present the evaluation metrics and analyze the experimental results in Section VI. The paper ends with concluding remarks in Section VII.
+
+\begin{figure*}[!t]
+  \centering
+  \subfloat[]{\includegraphics[width=2.2in]{mate}%
+  \label{mate}}
+  \quad
+  \subfloat[]{\includegraphics[width=2.7in]{FOV}%
+  \label{FOV}}
+  \quad
+  \subfloat[]{\includegraphics[width=2.7in]{obs_FOV}%
+  \label{obs_FOV}}
+  \quad
+  \subfloat[]{\includegraphics[width=3in]{hidden_FOV}%
+  \label{hidden_FOV}}
+  \quad
+  \caption{An example of multi-UAV tracking environment. (a) MATE: the simualtion environment adopted in this paper. (b) The FOV $F_{(i,t)}$ of a single UAV, which area remains constant over time (Eq.~\ref{cons1}). (c) The angular range $[\phi^s_{(i,t)}, \phi^e_{(i,t)}]$ of the hidden zone. (d) The hidden area $H_{(i,j,t)}$ blocked by the $j$-th obstacle.}
+  \label{FOV_example}
+\end{figure*}
+\section{Related Works}
+\par 
+In this part, we review and synthesize existing works to the problem addressed in this work. Specifically, we review existing literature related to MTT within multi-UAV systems, as well as communication aspects in DRL. 
+\subsection{Multi-Target Tracking}
+\par Recent advances in multi-target tracking have focused on trajectory optimization, cooperative control and communication policy.
+Research in UAV trajectory and control for MTT ranges from conventional control theory to modern machine learning techniques.
+\cite{15} proposes a distributed control framework using artificial potential fields to enable a team of UAVs to track dynamic perimeters, such as wildfires boundaries.
+To enhance the resource efficiency of the UAVs, \cite{16} introduces a tracking coverage algorithm featuring quantity-adjustment behaviors, which leverages k-means clustering to determine the optimal number of UAVs and employs a finite-time sliding mode controller for timely deployment.
+When facing the dynamic, uncertain and complex environments, these methods exhibit limited adaptability due to their dependence on accurate system models.
+ Driven by progress in model-free RL, \cite{17} and \cite{18} both utilize actor-critic based framework to learn optimal UAV trajectories.
+\cite{17} incorporates the concept of spatial information entropy to boost detection coverage, while \cite{18} focuses on providing seamless coverage for vehicles in cell-free networks.
+\par In addition to optimize target coverage, the motion control of UAV is also crucial for MTT. 
+\cite{22} develops a DRL controller with a novel reward function based on the cramér-rao lower bound. 
+This approach optimizes UAV positions to improve measurement quality by considering line-of-sight and non-line-of-sight conditions
+\cite{23} considers obstacle avoidance and target tracking tasks, it combines a hazard-aware weighting mechanism into pre-trained RL that balances the two tasks without requiring costly retraining.
+
+\par Efficient communication strategies are also crucial for multi-uav system in MTT scenarios. To ensure system resilience in the face of UAV malfunctions,
+\cite{19} utilizes a CommNet-based MARL  scheme that enables autonomous recovery and reliable surveillance.
+To address the high communication overhead in large-scale UAV swarms, \cite{20} using Lyapunov optimization to reduce  the raw data payload transmitted over wireless links while \cite{21} decreases transmission times by  employing a digital-twin model.
+
+\subsection{Communication-based Reinforcement Learning}
+\par In multi-agent reinforcement learning (MARL), the centralized training and decentralized execution framework has been broadly adopted, but it critically assumes that agents operate without communication during execution.
+This overlooks the reality that communication is a powerful mechanism for coordinating behaviors. 
+Consequently, communication-based reinforcement learning (Comm-RL) has emerged by allowing agents to learn what to communicate and when to communicate, leading to more complex and robust cooperative policy.
+
+\par Early works in Comm-RL, such as CommNet \cite{CommNet}, use a continuous communication channel, allowing agents to broadcast their hidden states to a central channel, where messages are averaged and then distributed back to all agents.
+However, this approach suffers from information overload issues in large-scale systems.
+To create more selective messages, ATOC \cite{ATOC} introduces an attentional mechanism for agents to identify the optimal timing for communication, which they achieve by forming dynamic groups with their proximate local neighbors.
+TarMAC \cite{TarMac} further advanced this by enabling agents to learn whom to communicate with via a signature-based soft attention network for targeted messaging.
+\par Other works have focused only on optimizing which messages to send in communications.
+LSC \cite{LSC} proposes a hierarchical communication structure and organizes agents into groups to balance local and global information flow via a learned routing protocol.
+To improve bandwidth efficiency, \cite{IROS} introduces a differentiable penalty for message length, which incentives agents to learn sparse, discrete communication protocols.
+Rather than just share state information, MAIC \cite{MAIC} learns to send incentive messages that directly bias the value functions of teammates by tailoring influential messages for explicit coordination.
+\par More recent approaches control communication flow through gating mechanisms. IC3Net \cite{IC3Net} introduces a simple gating mechanism via long short-term memory (LSTM) mechanism, which allows agents to find whether to broadcast their messages at each timestep.
+G2ANet \cite{G2A} employs a two-stage attention networks to first prune irrelevant connections (hard attention) and then weigh important ones (soft attention), thereby learning a sparse communication graph.
+Furthermore, MAGIC \cite{MAGIC} extends this concept with a scheduler module that uses a graph attention network to generate a dynamic communication graph specifying both the timing of communication and the corresponding interaction partners.
+This graph is then utilized by a GAT-based message processor for efficient information integration.
+
+
+\section{System Model}
+\par In this section, we introduce the concerned system model of multi-UAV surveillance in logistics transportation scenario.
+\par Let $\mathcal{U}=\{u_1, u_2, \ldots, u_{N_c}\}, \mathcal{G}=\{g_1, g_2, \ldots, g_{N_g}\}$ and $\mathcal{W}=\{w_1, w_2, \ldots, w_{N_w}\}$ be the sets of $N_c$ cooperative UAVs with onboard cameras, $N_g$ logistics loaded targets and $N_w$ warehouses.
+Suppose there are $N_o$ obstacles with radius $\mathcal{D}=\{d_1,\cdots, d_{N_o}\}$ in the environment, and the set of obstacles is denoted as $\mathcal{O}=\{o_1, o_2, \ldots, o_{N_o}\}$.
+\par At time step $t$, the position of any entity $e \in \mathcal{U} \cup \mathcal{G} \cup \mathcal{O} \cup \mathcal{W}$ is denoted as 
+\begin{equation}
+p(e) = (x(e), y(e)) \in \mathbb{R}^2,
+\end{equation}
+where $x(e)$ and $y(e)$ represent the x and y coordinates of entity $e$ at time step $t$, respectively.
+
+\par We modify the multi-agent tracking environment (MATE) \cite{mate} to accomodate specific requirements in this work, as illustrated in Fig. \ref{mate}.
+We assume that UAV hovering at a high altitude above an urban area, tracks targets by adjusting the panning and zooming of its onboard camera.
+The goal of ground target is to deliver its cargo to a designated warehouse while evading surveillance from the UAVs.
+To simulate realistic line of sight occlusions caused by structures like tall buildings, ground targets can utilize obstacles to break visual contact with the UAVs' cameras.
+In the implementation, the initial positions of UAVs and obstacles are randomly generated and then held constant. Thus, their positions are modified as $p(u_i),p(o_i)$, respectively.
+The UAV can adjusts its onboard camera's FOV by controlling its zooming and panning.
+At each timestep $t$, the coverage area of the $i$-th UAV's FOV is considered fixed. 
+We model the FOV of $i$-th UAV as a circular sector. The boresight, which is the central axis of the FOV, forms an angle $\alpha_{(i,t)}$ with the positive x-axis.
+As illustrated in Fig. \ref{FOV}, the total angular width of the FOV is represented by $\theta_{(i,t)}$, and the surveillance distance, also named visible line of sight, is denoted as $d_{(i,t)}$,
+which are constrained as follows
+\begin{equation}
+ \frac{1}{2} \theta_{(i,t)} {d^2_{(i,t)}}= \frac{1}{2} \theta_{(i,t^\prime)} {d^2_{(i,t^\prime)}},
+ \label{cons1}
+  \end{equation}
+where $t^\prime$ is an arbitrary timestep during the mission.
+Furthermore, we define the set of points comprising the FOV of $i$-th UAV at timestep t as
+  \begin{equation}
+    \begin{aligned}
+F_{(i,t)} = &\{ (x,y) \mid \rho((x,y),p(u_i))\leq d_{(i,t)},\\& \alpha_{(i,t)} - \frac{\theta_{(i,t)}}{2}\leq \rm atan2 \it{(y-y(u_i),x-x(u_i))}\\&\leq \alpha_{(i,t)} + \frac{\theta_{(i,t)}}{2} \},
+\end{aligned}
+  \end{equation}
+where $\rho(\cdot)$ is the Euclidean distance, and $\rm{atan2}$ computes the angle of the cartesian coordinate $(x,y)$ with respect to the positive x-axis.
+
+\begin{figure*}[!b]
+\vspace*{1pt}
+\hrulefill
+\begin{equation}
+\label{cons3}
+\begin{aligned}
+  \{(x,y) \in H_{(i,t)} \mid \phi \in [\phi^s_{(i,j)}, \phi^e_{(i,j)}],
+ L_{(i,j)} \cos(\phi - \beta_{(i,j)})
+      - \sqrt{d^2_{j} - L^2_{(i,j)} \sin^2(\phi - \beta_{(i,j)})} \leq \rho((x,y), p(u_i)) \leq d_{(i,t)},j \in [N_o]\}.
+\end{aligned}
+\end{equation}
+\end{figure*}
+
+\par Due to occlusions caused by obstacles, $F_{(i,t)}$ is insufficient to represent the UAV's actual visible range. Thus, we present the formulation of hidden zone $H_{(i,t)}$ of $i$-th UAV.
+As shown in Fig. \ref{obs_FOV}, for the $j$-th obstacle with the radius $r_j$, let $L_{(i,j)} = \rho(p(u_i,t),p(o_j,t))$ be the Euclidean distance between $i$-th UAV and $j$-th obstacle.
+The angle of the obstacle's center relative to the UAV is denoted by 
+\begin{equation}
+  \beta_{(i,j)}=\operatorname{atan2}(y(o_j)-y(u_i),x(o_j)-x(u_i)).
+\end{equation}
+The angle between the tangent from the UAV to the obstacle and the line connecting the UAV and the obstacle is denoted as $\delta_{(i,j)}=\arcsin(\frac{r_j}{L_{(i,j)}})$.
+Thus, the angular range of the  effective hidden zone is given by
+\begin{equation}
+  \begin{aligned}
+[\phi^s_{(i,j)}, \phi^e_{(i,j)}]=&[\alpha_{(i,t)}-\frac{\theta_{(i,j)}}{2}, \alpha_{(i,t)}+\frac{\theta_{(i,j)}}{2}]\\ &\cap [\beta_{(i,j)} - \delta_{(i,j)}, \beta_{(i,j)} + \delta_{(i,j)}],
+\end{aligned}
+\end{equation}
+with a constraint
+\begin{equation}
+    \label{cons2}
+  [\phi^s_{(i,j)}, \phi^e_{(i,j)}] \neq \emptyset.
+\end{equation}
+As shown in Fig. \ref{hidden_FOV}, for the $i$-th UAV at time step $t$, 
+the region blocked by the $j$-th obstacle, which is defined as the hidden zone $H_{(i,j,t)}$. A point $P$ with position $(x,y)$ is located within the hidden zone $H_{(i,j,t)}$ if it satisfies the constraints in Eq.~(\ref{cons3}), where $\phi = \operatorname{atan2}(y - y(u_i), x - x(u_i))$.
+Finally, the total hidden zone $H_{(i,t)}$ of $i$-th UAV at time step $t$ is defined as the union of hidden zones caused by all obstacles, i.e.
+\begin{equation}
+H_{(i,t)} = \bigcup_{j=1}^{N_o} H_{(i,j,t)}.
+\end{equation}
+
+
+\section{Problem Formulation}
+\par In the following part, we outline the core concepts that underpin our method, including a brief overview of the Markov decision process (MDP) and DRL framwork.
+Then we formulate the optimization problem and present the reinforcement learning setting.
+\subsection{Markov Decision Process}
+\par Formally, we model the MTT for multi-UAV system as a Markov Decision Process (MDP), which is characterized by a five-tuple, i.e.
+\begin{equation}\label{eq:1}
+ \mathcal{M} = (\mathcal{S}, \mathcal{A}, \mathcal{P}, \mathcal{R}, \gamma).
+\end{equation}.
+Here, $\mathcal{S}$ denotes the continuous state space, describing the environmental dynamics. and $\mathcal{A}$ represents the discrete action space available to the agent. The stochastic dynamics of the environment are governed by the transition probability $\mathcal{P}:\mathcal{S} \times \mathcal{A} \times \mathcal{S} \rightarrow [0,1]$. The immediate feedback received by the agent is quantified by $\mathcal{R}:\mathcal{S} \times \mathcal{A} \rightarrow \mathbb{R}$, and $\gamma \in [0, 1)$ serves as the discount factor balancing current and future gains.
+\par At time step $t$, the agent observes a state $s_t \in \mathcal{S}$ and executes an action $a_t \in \mathcal{A}$ based on a policy $\pi$. The environment then evolves to a new state $s_{t+1}$ according to the transition dynamics, and the agent receives an instantaneous reward $r_t = \mathcal{R}(s_t, a_t)$. The primary objective is to find an optimal policy $\pi^*$ that maximizes the expected discounted cumulative return, denoted as $G_t$, i.e.
+\begin{equation}\label{eq:2}
+G_t = \sum_{k=0}^{\infty} \gamma^k R_{t+k+1}.
+\end{equation}
+\par Accordingly, the state-value function $V_\pi(s)$, which estimates the long-term return starting from state $s$ under policy $\pi$, is formulated as
+\begin{equation}\label{eq:3}
+  V_\pi(s) = \mathbb{E}_{\pi} \left[ \sum_{k=0}^{\infty} \gamma^k r_{t+k} \bigg| s_t = s \right],
+\end{equation}
+To evaluate specific actions, we define the action-value function $Q_\pi(s, a)$. Considering the continuous nature of the state space, the Bellman equation for $Q_\pi(s, a)$ is expressed using an integral, i.e.
+\begin{equation}\label{eq:4}
+  Q_\pi(s, a) = \mathcal{R}(s, a) + \gamma \int_{\mathcal{S}} \mathcal{P}(s'|s, a) V_\pi(s') \, ds'.
+\end{equation}
+\subsection{Deep Reinforcement Learning}
+\par DRL leverages deep neural networks to function as approximators for either value functions or direct policies, categorizing algorithms into value-based and policy-based approaches, respectively. In the context of policy-based DRL, the primary objective is to optimize a policy $\pi_\theta(a|s)$, with parameters $\theta$, to maximize the expected cumulative return, i.e.
+\begin{equation}
+  \pi^{*}_{\theta} = \arg\max_{\theta} J(\theta),
+\end{equation}
+where the objective function $J(\theta)$ is defined as
+\begin{equation}
+  J(\theta) = \mathbb{E}_{s_0} \left[ V_{\pi_{\theta}}(s_0) \right],
+\end{equation}
+where $s_0$ is the initial state.
+\par \textbf{Proximal Policy Optimization (PPO)}: It is a breakthrough of policy-based DRL, which applies a clipped objective function to restrict the size of policy $\pi_{\theta}$ updates in each iteration.
+Namely, the clipped objective function of policy network in PPO is 
+\begin{equation}
+  L_{p} = \hat{\mathbb{E}}_t \left[ \min \left( \rho_t(\theta) \hat{A}_t, \text{clip}(\rho_t(\theta), 1-\epsilon, 1+\epsilon) \hat{A}_t \right) \right],
+  \label{ppo loss}
+\end{equation}
+where $\rho_t(\theta)$ is the probability ratio
+\begin{equation}
+  \rho_t(\theta) = \frac{\pi_{\theta}(a_t|s_t)}{\pi_{\theta^{\prime}}(a_t|s_t)}.
+\end{equation}
+$\hat{A}_t$ is the advantage function calculated using Generalized Advantage Estimation (GAE) \cite{gae}. $\text{clip}(\cdot)$ denotes an operation that if $\rho_t(\theta)$ is outside the range of $[1-\epsilon, 1+\epsilon]$, the objective function is clipped to prevent large policy updates. $\epsilon$ acts as a hyperparameter that controls the range of clipping. 
+Simultaneously, the value network approximates value function by minimizing squared error loss, i.e.
+\begin{equation}
+  L_{v} = \hat{\mathbb{E}}_t \left[ (V_\theta(s_t) - V_t^{\prime})^2 \right],
+\end{equation}
+where $V_{t}^{\prime}=\hat{A_t}+V_{\pi_{\theta^{\prime}}}(s_t)$ is the target value function.
+
+\subsection{Optimization Problem Formulation}
+\par \textbf{Cumulative Tracking Time per Transportation}: Since obstacles can obstruct the line of sight of UAVs, it is impractical to expect all targets to be continuously tracked in each cargo transportation time $T_{(i,k)}$.
+Here, we define the $k$-th cargo transportation task for the $i$-th target as the process of delivering a cargo from warehouse $w_m$ to warehouse $w_n$ and then reloading. The cargo transportation time is consequently defined as $T_{(i,k)}$.
+We define the indicator function $I(g_{i},t)$, to represent whether the $i$-th target $g_i \in \mathcal{G}$ is being tracked by any UAV, i.e.
+\begin{equation}
+I(g_{i},t) = \begin{cases}
+1, & p(g_{i}) \in \bigcup_{j=1}^{N_c} (F_{(j,t)} \setminus H_{(j,t)}), \\
+0, & \text{otherwise}.
+\end{cases}
+\end{equation}
+Then, we can express the cumulative tracking time $\Psi(i,k)$ for $k$-th transportation for $i$-th target as
+\begin{equation}
+\Psi(i,k) = \sum_{t=1}^{T_{(i,k)}} I(g_{i},t), k\in \mathbb{N}.
+\end{equation}
+\par \textbf{Objective Function}: First, we impose a finite time horizon $T$, a common trick in reinforcement learning for each episode, and it is subjected to the following constraints
+\begin{equation}
+  \label{cons4}
+\sum_{k=1}^{K} T_{(i,k)} \leq T, \forall i \in \mathcal{G}, \exists K \in \mathbb{N}.
+\end{equation}
+The objective of this work is to maximize the cumulative tracking time for all targets during their cargo delivery missions.
+We aim to find a optimal sequence of UAVs' panning and zooming actions over the time horizon $T$ to maximize the total $\Psi$ for all targets.
+Let the set of control variables for the UAVs be $\operatorname{\mathrm{A}} = \{\alpha_{(i,t)}\}_{\forall i,t}$ and $\mathrm{\Theta} = \{\theta_{(i,t)}\}_{\forall i,t}$, 
+the optimization problem can be formulated as follows
+\begin{equation}
+\begin{aligned}
+\mathcal{P}: \underset{\mathrm{A}, \Theta}{\operatorname{max}} & \sum_{i=1}^{N_{g}}\sum_{k} \Psi(i,k) \\
+\text { subject to } & \mathrm{C} 1: \text{Eq.~(\ref{cons1})}\\
+& \mathrm{C} 2: \text{Eq.~(\ref{cons2})} \\
+& \mathrm{C} 3: \text{Eq.~(\ref{cons4})}
+\end{aligned}
+\end{equation}
+
+
+\subsection{Reinforcement Learning Setting}
+\par In this part, a reinforcement learning-based method is adopted to address the optimization problem $\mathcal{P}$. 
+We modified some details of the MATE environment \cite{mate}.
+The descriptions of the state space, action space, and reward function for the UAV agent are detailed as follows.
+\par \textbf{State space of target}: Target is an omnidirectional ground vehicle loaded with cargo. 
+The state space $s_g$ includes the position $p(g_i)$, the sensible range $R_g$ of the target, the maximun speed $v_{m}$, 
+the destination warehouse $w_d$, the indicating variable $I(g_i,t)$ showing whether the target has been checked by the UAV,
+the indicating variable $I(g_i,k)$ showing whether the $k$-th tracking task has been completed (or the $k$th transportation task for target $i$ failed, respectively)
+and the current cumulative tracking time in $k$-th transportation
+\begin{equation}
+\Psi(g_i,t^{\prime},k)=\sum_{t=1}^{t^{\prime}}I(g_{i},t), t^{\prime}\leq T_{(i,k)}.
+\end{equation}
+\par A successful tracking task for $i$-th target is defined as $\Psi(g_i,t^{\prime},k)=\Psi_{m}$, where $\Psi_{m}$ is a hyperparameter used to adjust the difficulty of the task. 
+Thus, the indicator variable $I(g_i,k)$ is defined as
+\begin{equation}
+  I(g_{i},k) = \begin{cases}
+0, &  \Psi(g_i,t^{\prime},k)\geq \Psi_{m}, \\
+1, & \text{otherwise}.
+\end{cases}
+\end{equation}
+Moreover, once the tracking task is completed, $\Psi(g_i,t^{\prime},k)$ is reset to $0$ and only begins to accumulate again when the next transportation task starts.
+Consequently, the maximum value of $\Psi(i,k)$ is also limited to $\Psi_{m}$.
+\par \textbf{Action space of target}: The action space is defined by displacements that compose a velocity vector $v =(\Delta x, \Delta y)$,  which is then constrained by the maximum speed $v_{m}$.
+The collision involving the target is considered as elastic. In this paper, we set the target motion policy as a greedy algorithm based approach.
+\par \textbf{State space of UAV}: The state space for each UAV
+\begin{equation}
+  s_u=[s_o, s_g^0,s_g^1,\ldots, s_g^{N_g}]
+\end{equation}
+consists of self-state $s_o$ and the target states if target is observed.
+The own state includes the position $p(u_i)$, the current visible line of sight $R_u$, the viewing direction angle $\alpha_{(i,t)}$, the FOV angle $\theta_{(i,t)}$, the maximum possible line of sight $d_{m}$, the maximum panning speed $\Delta \alpha_{m}$ and the maximum zooming speed $\Delta \theta_{m}$.
+For $i$-th target, if it is observed by the UAV, its state $s_g^i$ is known to the UAV, otherwise, the value $s_g^i$ in $s_u$ is set to zero.
+\par \textbf{Action space of UAV}: The action space $a_u$ is defined by the panning and zooming actions $(\Delta \alpha, \Delta \theta)$ that the UAV can take to track the targets.
+In this paper, we discretize the action space into 25 actions, i.e.
+\begin{equation}
+  \operatorname{action}[i+5\times j] = (a\cdot \Delta \alpha_{m}, b\cdot \Delta \theta_{m}),
+\end{equation}
+where $i,j \in \{0,1,2,3,4\}, a=\frac{2i}{n-1}-1,b=\frac{2j}{n-1}-1$. $\Delta \alpha_{m}$ and $\Delta \theta_{m}$ are the maximum panning and zooming speeds, respectively.
+\par \textbf{Reward function}: The reward function $R(t)$ is designed to encourage the UAV to maximize the $\Psi(i,k)$ for all target.
+Namely, the reward function at time step $t$ is defined as
+\begin{equation}
+  R(t) = 
+\begin{cases} 
+  -10, \text{if task failed}, \\
+  \displaystyle\sum_{g_i \in G} I(g_i, k) \cdot I(g_i, t) \cdot \exp(\varepsilon(N_j - 1)),\text{otherwise}.
+\end{cases}
+\label{reward function}
+\end{equation}
+where $I(g_i,k)\cdot I(g_i,t)$ indicates that the reward is applied only when target $g_i$ is being tracked and its coresponding tracking task is not completed.
+$N_j$ is the number of UAVs currently tracking target $g_i$. $\varepsilon$ is a hyperparameter to adjust the weight of $N_j$ in the reward function.
+This means if there are more than one UAV tracking the same target, the reward is reduced.
+
+
+\section{Communication-Efficient Surveillance Algorithm for Multi-UAV in Logistics Transportation}
+\par To tackle the challenge of efficient communication in multi-UAV surveillance task, we draw inspiration from \cite{G2A} and \cite{MAGIC}, which utilize graph neural networks to model multi-agent cooperation. We propose a GAT-based communication graph construction and a message passing mechanism for reinforcement learning.
+\subsection{Communication Graph Construction}
+\par As shown in Fig. \ref{fig: net},  at timestep $t$, the state for each UAV $s_{u_i}^{t}$ is first encoded by a fully-connected (FC) layer to obtain a latent representation $e^{t}_i$.
+The encoded state $e^{t}_i$ is then fed into a gated recurrent unit (GRU) cell to generate a hidden state $h^{t}_i$ by
+\begin{equation}
+  h_i^t = r(e(s_{u_i}^t),h_i^{t-1}),
+\end{equation}
+where $e(\cdot)$ is an encoding layer for the state, which is implemented via a FC layer. $r(\cdot)$ is the GRU layer.
+\par Next, the hidden states of all UAVs are used to construct a directed communication graph. This module is named as the message passing component, i.e.
+\begin{equation}
+  G^t = f_{1}(h^t_1,h^t_2,\ldots,h^t_{n}).
+\end{equation}
+\par The message passing component $f_{1}$ consists of a GAT module and a hard attention-based graph generator which uses a FC layer and a Gumble-Softmax reparameterization trick to prune the fully-connected graph into a sparse and directed graph.
+The GAT encoder has the same form as that in \cite{13}.
+The attention coefficient $e_{ij}^t$ between node $i$ and node $j$ is computed as
+\begin{equation}
+e_{ij}^t = \varphi(a^T [W h_i^t || W h_j^t]),
+\end{equation}
+and the normalized attention coefficient $\alpha_{ij}^t$ is given by
+\begin{equation}
+\alpha_{ij}^t = \frac{\exp(e_{ij}^t)}{\sum_{k\in N_i\cup i} \exp(e_{ik}^t)},
+\end{equation}
+% \begin{equation}
+%   \begin{aligned}
+%       e_{ij}^t &= \sigma(a^T [W h_i^t || W h_j^t]),\\
+%       \alpha_{ij}^t &= \frac{\exp(e_{ij}^t)}{\sum_{k\in N_i\cup i} \exp(e_{ik}^t)},\\
+%   \end{aligned}
+% \end{equation}
+where $\varphi(\cdot)$ is the leaky ReLU activation function \cite{LeakyReLU}, $W \in \mathbb{R}^{d\times d^\prime}$ is a learnable weight matrix where $d$ and $d^\prime$ are the dimensions of the output feature and message feature, respectively,
+$a \in \mathbb{R}^d$ is a learnable weight vector, 
+and $N_i\cup i$ is the set of neighbors of node $i$ including itself.
+Then the node feature $\hat{h}_i^t$ is given by 
+\begin{equation}
+  \hat{h}_i^t = \sigma(\sum_{j\in N_i\cup i} \alpha_{ij}^t W h_j^t),
+\end{equation}
+where $\sigma(\cdot)$ is a exponential linear unit (ELU) activation function \cite{ELU}.
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=6.5in]{net}
+  \caption{Architecture of the communication-efficient multi-UAV surveillance algorithm.}
+   \label{fig: net}
+\end{figure*}
+Then we concatenating the node feature vectors pairwise and feed them into a FC layer following by a Gumble-Softmax function. It is formulated as
+\begin{equation}
+  g^t_{ij} = g_m(e([\hat{h}_i^t || \hat{h}_j^t])),
+\end{equation}
+where $g_m(\cdot)$ is the Gumble-Softmax function.
+The outputs $g^t_{ij}$ then form the adjacency matrix $G_t$, representing the directed communication graph.
+The element $g^t_{ij}$ is a binary value. If $g^t_{ij}=1$, it indicates that UAV $j$ can send message to UAV $i$ at timestep $t$; otherwise, if $g^t_{ij}=0$, there is no communication link from UAV $i$ to UAV $j$.
+
+\begin{algorithm}[!t]
+  \caption{Communication-Enhanced Multi-UAV Surveillance Algorithm}
+% \renewcommand{\algorithmicrequire}{\textbf{Input:}} 
+% \renewcommand{\algorithmicensure}{\textbf{Output:}}
+  \begin{algorithmic}[1]
+  \STATE \textbf{Input:} Number of UAVs $N_c$, Number of targets $N_g$, Episode horizon $T$
+  \STATE \textbf{Output:} Optimal panning and zooming policy $\pi_{\theta}$
+  \STATE Initialize policy network $\pi_{\theta}$, value network $V_{\phi}$
+  \STATE Set PPO hyperparameters: $\epsilon$, learning rate $\alpha$, batch size $b$
+  \FOR{episode = 1 to $N$}
+    \STATE Reset environment, get initial states $\{s_{u_i}^0\}_{i=1}^{N_c}$
+    \STATE Initialize trajectory buffer $\mathcal{B}$
+    \FOR{$t = 0$ to $T-1$}
+      \FOR{each UAV $i = 1$ to $N_c$}
+        \STATE Encode state: $e_i^t = e(s_{u_i}^t)$
+        \STATE Update hidden state: $h_i^t = r(e_i^t, h_i^{t-1})$
+      \ENDFOR
+      \STATE Messages passing: $G^t = f_{1}(\{h_i^t\}_{i=1}^{N_c})$
+      \STATE Messages aggregating: \\
+        $\{m_i^t\}_{i=1}^{N_c} = f_{2}(\{h_i^t\}_{i=1}^{N_c}, G^t)$
+      \FOR{each UAV $i = 1$ to $N_c$}
+        \STATE Sample action: $a_i^t \sim \pi_{\theta}(\cdot | m_i^t)$
+        \STATE Compute value: $v_i^t = V_{\phi}(m_i^t)$
+      \ENDFOR
+      \STATE Execute actions $\{a_i^t\}_{i=1}^{N_c}$, get rewards $\{r_i^t\}_{i=1}^{N_c}$ and next states
+      \STATE Store transition $(s_{u_i}^t, a_i^t, r_i^t, v_i^t)$ in $\mathcal{B}$
+    \ENDFOR
+    \STATE Compute advantages $\{\hat{A}_i^t\}$ using generalized advantage estimation
+    \STATE Compute returns $\{R_i^t\}$ 
+    \FOR{$k = 1$ to $K$}
+      \STATE Sample mini-batch of transitions $b$ from $\mathcal{B}$ if buffer size $> b$
+      \STATE Calculate PPO loss: $L_p$ and $L_v$
+      \STATE Update policy: $\theta \leftarrow \theta + \alpha \nabla_{\theta} L_p$
+      \STATE Update value function: $\phi \leftarrow \phi + \alpha \nabla_{\phi} L_v$
+    \ENDFOR
+  \ENDFOR
+  \STATE \textbf{Return:} Optimized policy $\pi_{\theta}$
+\end{algorithmic}
+\label{alg1}
+\end{algorithm}
+
+\subsection{Message Integration}
+\par After constructing the communication graph $G_t$, each UAV aggregates messages from its neighbors defined by $G_t$ using a soft-attention network.
+We name this module as the message integration component. 
+It takes the hidden states of all UAVs and the communication graph $G_t$ as inputs, and outputs the integrated observation for each UAV. This process is represented as 
+\begin{equation}
+m_{i}^t = f_{2}(h_1^
+t,h_2^t,\ldots,h_n^t,G_t),
+\end{equation}
+where $f_{2}$ is the message integration component.
+\par The message integration component consists of a self-attention network tyo learn the weight of each edge in $G_t$.
+The query, key and value vectors are computed by linear transformations of the hidden states, i.e.
+\begin{equation}
+    q_i^t = W_q h_i^t,\ k_j^t = W_k h_j^t,\ v_j^t = W_v h_j^t,
+\end{equation}
+where $W_q, W_k, W_v \in \mathbb{R}^{d_k\times d^\prime}$ are learnable weight matrices, and $d_k$ is the dimension of the key vectors.
+The attention weights are then calculated using the scaled dot-product attention mechanism, i.e.
+\begin{equation}
+  \beta_{ij}^t = \frac{\exp((q_i^t)^T k_j^t/\sqrt{d_k})}{\sum_{k\in N_i\cup i} \exp((q_i^t)^T k_k^t/\sqrt{d_k})},
+\end{equation}
+Finally, the integrated observation $m_i^t$ for UAV $i$ is computed as a weighted sum of the value vectors from its neighbors, modulated by the communication graph $G_t$, i.e.
+\begin{equation}
+  m_i^t = \sum_{j\in N_i\cup i} g_{ij}^t \beta_{ij}^t v_j^t.
+\end{equation}
+
+\par Through the message passing and message integration components, 
+each UAV can get a pruned graph where each agent is connected to only a few neighbors, 
+and the messages from these neighbors are weighted by the self-attention mechanism.
+Then the integrated observation $m_i^t$ is fed to the policy network to generate each UAV's corresponding action.
+We employ PPO algorithm to train the policy network in this paper.
+The loss function of the policy network is defined in Eq.~(\ref{ppo loss}) mentioned above.
+The algorithm of proposed method is summarized in Algorithm \ref{alg1}.
+
+
+\section{Experiment and Results}
+\par In this section, we first introduce the experimental setup, including the baseline methods, evaluation metrics, and experiment setup.
+Then, we present the results and analysis of our proposed method compared to baseline methods.
+\subsection{Baseline Methods}
+\par \textit{Independent PPO (IPPO)}: IPPO is a widely used baseline in multi-agent reinforcement learning, which trains each agent independently using PPO algorithm without any communication between agents.
+We implement IPPO using the same policy network as our proposed method, but without the communication components.
+\par \textit{CommNet}: CommNet \cite{CommNet} is communication-based reinforcement learning method. 
+At each step, every agent broadcasts its hidden state vector, and in turn, receives a communication vector that is the average of the hidden states from all other agents. 
+We consider it as a representation of fully-connected communication.
+\subsection{Evaluation Metrics}
+\par \textit{Episode Reward}: Episode reward is the most direct metric to analyze the converagence speed and stability of the training process.
+The reward at each timestep is defined in Section IV.
+\par \textit{Success Rate}: Success rate is defined as the ratio of successfully completed tracking tasks to the total number of tracking tasks attempted by all targets during one episode.
+Specifically, this is calculated by counting the number of times that $I(g_i,k)=0$.
+\par \textit{Coverage Rate}: We adopt the method for calculating the coverage rate from \cite{mate}.
+The coverage rate is corelating to episode reward, but it is more intuitive to reflect the performance of the surveillance task.
+Given an episode with length $L$, the coverage rate of this episode is defined as
+\begin{equation}
+  \text{Coverage Rate} = \frac{1}{L}\sum_t^L \frac{\sum_{i}^{N_g} I(g_i,t)}{N_g}.
+\end{equation}
+\par \textit{Communication Efficiency}: Communication efficiency is a metric used to measure the performance gain resulting from message passing in Comm-RL.
+To quantify communication efficiency, we use the performance gain to divide the communcation graph density \cite{MAGIC}.
+The graph density is defined as the sparsity of the adjacency matrix $G_t$.
+Namely, if a graph is fully-connected, its density is $1$; if a graph has no edges, its density is $0$.
+The performance gain is defined as the improvement in coverage rate and success rate achieved by Comm-RL compared to IPPO.
+Namely, assume that the success rate of ours method is $\lambda_1$, the no-communication baseline method IPPO is $\lambda_0$, the average graph density over last 2000 episodes is $\kappa$, then the performance gain is defined as $\lambda_g = \frac{\lambda_1 - \lambda_0}{\kappa}$.
+\subsection{Experiment Setup}
+\par We modify some details of the MATE environment to fit our scenario, as described in Section IV.
+The hyperparameters used in our experiments are listed in Table \ref{tab:1}.
+\begin{table}[!t]%调节图片位置，h：浮动；t：顶部；b:底部；p：当前位置
+	\centering
+	\caption{Critic Parameters for Training}
+	\label{tab:1}  
+	\begin{tabular}{cccc ccc}%表格中的数据居中，c的个数为表格的列数
+		\Xhline{1px}\noalign{\smallskip}	
+		Parameter & Description & Value\\
+		\noalign{\smallskip}\hline\noalign{\smallskip}
+    $L$ & boundary length of the environment & 2000 \\
+    $N_w$ & quantity of warehouses & 4 \\
+    $N_o$ & quantity of obstacles & 9 \\
+    $N_g$ & quantity of targets & 8\\
+    $N_u$ & quantity of UAVs & {4,8}\\
+    $\Delta \alpha_{m}$ & max panning speed & $\pi/9$ \\
+		$\Delta \beta_{m}$ & max zooming speed & $\pi/{72}$ \\
+    $\theta_{1}$ & max zooming angle & $\pi/{2}$\\
+    $\theta_{2}$ & min zooming angle & $\pi/{6}$\\
+    $v_{m}$ & max target speed & 20 \\
+    $R_g$ & sensible range of target & 500 \\
+    $\Psi_{m}$ & tracking time requirement & 40 \\
+    $\mathcal{D}$ & the radius set of obstacles & [25,100] \\
+    $T$ & finite episode horizon & 600\\
+    $T_{m}$ & total  training step& $6e^6$\\
+    $\varepsilon$ & reward parameter& -0.02\\
+    $batch\_size$ & number of episode to train & 32 \\
+    $rnn\_embed$ & hidden state size for GRU layer& 128 \\
+    $mlp\_embed$ & hidden state size for FC layer& 128 \\
+    $gat\_embed$ & hidden state size for GAT layer & 256\\
+    $K$ & number of epochs for PPO & 5\\
+    $\alpha$ &learning rate & $5e^{-3}$\\
+    $\gamma$ & discount factor & 0.99\\
+    $\lambda$ & GAE parameter & 0.95\\
+		\noalign{\smallskip}\Xhline{1px}
+	\end{tabular}
+\end{table}
+\par It is worth to note that we provide two scenarios with four and eight UAVs, respectively.
+The value of max surveillance distance $d_{m}$ for UAV is not listed in Table \ref{tab:1} because it is dependent on the number of UAVs.
+If the hyperparameter $d_{m}$ keeps constant in both scenarios, 
+the total coverage area of UAVs in the eight-UAV scenario will be significantly larger than that in the four-UAV scenario, which may mask the impact of the communication that has on UAV cooperation.
+Therefore, we first set $d_{m}=1500$ for the four-UAV scenario, 
+and we set $d_{m}^{\prime}=1060$ for the eight-UAV scenario to ensure that the total coverage area of UAVs in both scenarios is roughly equal.
+This value is calculated based on the Eq.~(\ref{cons1}), i.e.
+\begin{equation}
+  4 \cdot \frac{1}{2} \theta {d^2_{m}} \approx 8 \cdot \frac{1}{2} \theta {{d^{\prime}}^{2}_{m}}.
+\end{equation}
+The entire simulation experiments in this paper are conducted on AMD Ryzen 9950x3D CPU with NVIDIA GeForce RTX 4090 GPU in Ubuntu 24.04 LTS.
+
+
+\subsection{Results and Analysis}
+\par First, we present the training curves of episode reward for the three methods in both scenarios, as shown in Fig. \ref{rew}.
+We can observe that our proposed method achieves a higher episode reward than  the baseline methods in both scenarios.
+In 4UAVs scenario, although the IPPO baseline method obtains a higher episode reward before 2000 episodes, its curve quickly becomes stable.
+On the other hand, the Comm-RL based methods show a much steeper initial increase and ultimately converge to a higher episode reward.
+We observe the similar trend in the 8UAVs scenario as well.
+This behavior is reasonable and can be attributed to IPPO's design. 
+The algorithm's reliance on individual observations reduces the state space, which accelerates convergence. 
+The trade-off, however, is that the lack of inter-agent communication imposes a ceiling on the achievable performance.
+
+\begin{figure*}[!t]
+  \centering
+  \subfloat[]{\includegraphics[width=3.2in]{4v8-9_reward}%
+  \label{fig_first_case}}
+  \quad
+  \subfloat[]{\includegraphics[width=3.2in]{8v8-9_reward}%
+  \label{fig_second_case}}
+  \quad
+  \caption{Episode reward in different methods. (a) 4 UAVs scenario. (b) 8 UAVs scenario.}
+    \label{rew}
+\end{figure*}
+\begin{figure}[htbp]
+  \includegraphics[width=3in]{suc}
+  \caption{The success rate comparisons for three methods. (a) 4 UAVs scenario. (b) 8 UAVs scenario.}
+   \label{suc}
+\end{figure}
+\par Additionally, we further observe that with an increase in the number of UAVs, the performance disparity between our approach and CommNet grows larger.
+Moreover, the baseline method CommNet exhibits significant fluctuations during the training process in 8UAVs scenario.
+This instability may be due to the fully-connected communication structure of CommNet, 
+which can lead to information overload and make it difficult for agents to learn effective communication strategies.
+
+\par Fig. \ref{suc} show the success rate of the three methods in both scenarios.
+Simulation results reveal that our approach and the two other baseline methods all reach a 60\% success rate in both settings.
+Moreover, the success rates of all methods improve as the number of UAVs increases, 
+which is intuitive for a greater number of cameras provides a higher probability of monitoring the targets since more cameras can cover a larger area.
+However, it is obvious to find that IPPO has much lower success rate compared to the other two methods, at only 60\% and 70\%, 
+whereas the other two methods both achieve rates exceeding 80\% in the 8-UAV scenario.
+This indicates that communication between UAVs is crucial for enhancing the success rate of multi-UAV surveillance tasks.
+However, whom to communicate with is also an important issue.
+CommNet, which employs a fully-connected communication structure, does not outperform our method, which utilizes a sparse communication graph.
+It allows UAV to broadcast messages to all other UAVs, which may make it difficult for agents to learn effective messages.
+In the 4-UAV scenario, the performance gap between our method and CommNet is marginal, at approximately 2.5\%. 
+However, this gap widens to around 5\% in the more complex 8-UAV scenario, 
+which demonstrates that our approach effectively enables UAVs to learn which agents to communicate with.
+
+\par We also consider the coverage rate, a metric which, instead of focusing on the current surveillance task, 
+evaluates the continuity of target coverage over the entire duration.
+This is meaningful for real-world tasks; for instance, a mission to pursue a suspect requires that the line of sight is never lost.
+The results are described in Fig. \ref{cov}.
+We can observe that our method consistently outperforms the other two methods in both scenarios.
+In the 4-UAV scenario, our method achieves a coverage rate of 47.6\%,
+which is 3.6\% higher than CommNet and 9.4\% higher than IPPO.
+Interestingly, unlike the success rate, the coverage rate does not show a significant increase in the 8-UAV scenario.
+The performance gain for all algorithms is within 1.5\%.
+In fact, as mentioned previously, the objective of the task in this paper is not to maximize the coverage rate. 
+This is also reflected in the reward function, defined in Eq.~(\ref{reward function}), 
+which specifies that once a UAV completes its surveillance task for a target, no additional reward is provided for continuing to track it.
+
+\begin{figure}[htbp]
+  \includegraphics[width=3in]{cov}
+  \caption{Coverage rate of the three methods.(a) 4 UAVs scenario. (b) 8 UAVs scenario.}
+   \label{cov}
+\end{figure}
+
+
+
+\section{Conclusion}
+\par In this paper, we investigated a cooperative multi-target tracking task for a team of UAVs in cargo transportation surveillance scenarios. 
+We proposed a communication-efficient multi-agent reinforcement learning framework that enables UAVs to learn their control policies. 
+Our approach harnesses a graph attention network to build a sparse, directed communication topology, enabling agents to communicate selectively with their most relevant teammates at each time step.
+This dynamic graph pruning, made differentiable via the Gumble-Softmax trick, is integrated into an end-to-end learning pipeline. Simulations conducted in MATE demonstrated the effectiveness of our proposed method. 
+Compared to IPPO and CommNet, 
+the proposed approach achieved superior performance across multiple metrics, including episode reward, success rate, and coverage rate. 
+Future work could explore extending this framework to more complex scenarios involving heterogeneous UAV teams, dynamic obstacles, and realistic communication constraints such as bandwidth limitations and latency. 
+
+\bibliographystyle{IEEEtran}
+\bibliography{Reference}
+
+\end{document}

@@ -1,0 +1,108 @@
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, Tuple, Union
+
+import torch
+
+from mate.config import MateConfig
+from mate.env import TorchMultiAgentTracking
+from mate.greedy import TorchGreedyTargetPolicy
+from mate.wrappers import AuxiliaryCameraRewards, ObservationPipeline
+
+__all__ = ['TorchMultiCamera']
+
+DEFAULT_COEFFICIENTS = {'raw_reward': 1.0}
+
+
+class TorchMultiCamera:
+
+
+    def __init__(
+        self,
+        config: Union[MateConfig, Dict[str, Any], str, None] = None,
+        num_envs: int = 1,
+        device: Union[str, torch.device] = 'cuda' if torch.cuda.is_available() else 'cpu',
+        dtype: torch.dtype = torch.float32,
+        seed: int = 0,
+        coefficients: Optional[Dict[str, float]] = None,
+        reduction: str = 'mean',
+        target_noise_scale: float = 0.5,
+        **kwargs,
+    ) -> None:
+        if 'levels' in kwargs:
+            raise TypeError(
+                '`levels` was removed: Camera actions are now four-dimensional and continuous.'
+            )
+        self.env = TorchMultiAgentTracking(
+            config, num_envs=num_envs, device=device, dtype=dtype, seed=seed, auto_reset=True,
+            **kwargs,
+        )
+        self.num_envs = self.env.num_envs
+        self.num_cameras = self.env.num_cameras
+        self.device = self.env.device
+        self.dtype = self.env.dtype
+
+        self.action_dim = self.env.camera_action_dim
+        self.action_low = self.env.camera_action_low
+        self.action_high = self.env.camera_action_high
+        self.opponent = TorchGreedyTargetPolicy(self.env, noise_scale=target_noise_scale)
+        self.observation_pipeline = ObservationPipeline(
+            'camera',
+            self.env.num_cameras,
+            self.env.num_targets,
+            self.env.num_obstacles,
+            device=self.device,
+            dtype=self.dtype,
+        )
+        self.auxiliary_rewards = AuxiliaryCameraRewards(
+            DEFAULT_COEFFICIENTS if coefficients is None else coefficients, reduction=reduction
+        )
+        self.observation_dim = self.env.camera_observation_dim
+
+    def seed(self, seed: int) -> int:
+        return self.env.seed(seed)
+
+    def reset(self) -> torch.Tensor:
+
+        camera_obs, _ = self.env.reset()
+        self.opponent.reset()
+        return self.observation_pipeline(camera_obs)
+
+    def step(
+        self, action: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, Any]]:
+
+        camera_action = torch.as_tensor(action, device=self.device)
+        if not camera_action.dtype.is_floating_point:
+            raise TypeError(
+                f'Camera actions must be floating-point values; got {camera_action.dtype}.'
+            )
+        expected_shape = (self.num_envs, self.num_cameras, self.action_dim)
+        if tuple(camera_action.shape) != expected_shape:
+            raise ValueError(
+                f'Camera actions must have shape {expected_shape}; '
+                f'got {tuple(camera_action.shape)}.'
+            )
+        camera_action = camera_action.to(dtype=self.dtype)
+
+        target_action = self.opponent.act()
+        (camera_obs, _), (team_reward, _), done, info = self.env.step(
+            (camera_action, target_action)
+        )
+
+        if 'done_indices' in info:
+            self.opponent.reset(info['done_indices'])
+            final_camera, final_target = info['final_observation']
+            info['final_observation'] = (
+                self.observation_pipeline(final_camera),
+                final_target,
+            )
+
+        observations = self.observation_pipeline(camera_obs)
+        rewards = self.auxiliary_rewards(team_reward, self.num_cameras, info)
+        info['reward'] = rewards
+        dones = done.unsqueeze(-1).expand(-1, self.num_cameras)
+        return observations, rewards, dones, info
+
+    def __str__(self) -> str:
+        return f'{self.__class__.__name__}({self.env})'

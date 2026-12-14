@@ -1,0 +1,36 @@
+# --- 本地工具与状态 ---
+.workbuddy/
+__pycache__/
+*.pyc
+.DS_Store
+
+# --- 私钥：绝不入库 ---
+id_ed25519_mate
+id_ed25519_mate.pub
+
+# --- 明确排除的源文档 ---
+修改方向.doc
+
+# --- 实验产物（checkpoint / metrics / 回放）---
+matev2/runs/
+
+# --- 第三方参考实现（各自带 .git，仅作阅读参考）---
+ActiveObjectTracking/
+MAGIC/
+
+# --- 大文件与重复打包 ---
+*.zip
+*.pdf
+paper/*.pptx
+
+# --- LaTeX 编译中间产物 ---
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.dvi
+paper/*.log
+paper/*.synctex.gz
+paper/*.out
+paper/*.toc
+paper/*.fls
+paper/*.fdb_latexmk
