@@ -10,6 +10,7 @@ from mate import constants as consts
 __all__ = [
     'target_discrete_grid',
     'ObservationPipeline',
+    'StatePipeline',
     'AuxiliaryCameraRewards',
 ]
 
@@ -120,9 +121,42 @@ class ObservationPipeline:
         return out
 
 
+class StatePipeline:
+
+    def __init__(
+        self,
+        num_cameras: int,
+        num_targets: int,
+        num_obstacles: int,
+        device=None,
+        dtype: torch.dtype = torch.float32,
+        rescale: bool = True,
+    ) -> None:
+        low, high = consts.state_bounds(num_cameras, num_targets, num_obstacles, device, dtype)
+        self.low, self.high = low, high
+        self.rescale = rescale
+        bounded_below = torch.isfinite(low)
+        bounded_above = torch.isfinite(high)
+        self.full_scale = bounded_below & bounded_above & (high > low)
+        self.shift_only = bounded_below & ~self.full_scale
+        self.scale = torch.where(
+            self.full_scale, 2.0 / (high - low).clamp_min(1e-12), torch.zeros_like(low)
+        )
+
+    def __call__(self, state: torch.Tensor) -> torch.Tensor:
+
+        if not self.rescale:
+            return state
+        shifted = state - self.low
+        scaled = shifted * self.scale - 1.0
+        return torch.where(
+            self.full_scale, scaled, torch.where(self.shift_only, shifted, state)
+        )
+
+
 class AuxiliaryCameraRewards:
 
-    SUPPORTED_KEYS = ('raw_reward', 'coverage_rate', 'success_rate', 'baseline')
+    SUPPORTED_KEYS = ('raw_reward', 'mean_coverage_rate', 'instant_coverage_rate', 'success_rate', 'baseline')
     REDUCTIONS = ('mean', 'sum', 'max', 'min', 'none')
 
     def __init__(self, coefficients: Dict[str, float], reduction: str = 'none') -> None:
@@ -140,7 +174,8 @@ class AuxiliaryCameraRewards:
 
         values = {
             'raw_reward': raw_reward,
-            'coverage_rate': info['coverage_rate'],
+            'mean_coverage_rate': info['mean_coverage_rate'],
+            'instant_coverage_rate': info['instant_coverage_rate'],
             'success_rate': info['success_rate'],
             'baseline': torch.ones_like(raw_reward),
         }

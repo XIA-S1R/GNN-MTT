@@ -6,7 +6,7 @@ import torch
 
 from mate.algorithms.actions import discrete_camera_actions
 from mate.algorithms.model import CommunicationPolicy
-from mate.algorithms.ppo import compute_gae
+from mate.algorithms.ppo import ReturnScaler, compute_gae
 from mate.constants import TERRAIN_SIZE
 from mate.env import TorchMultiAgentTracking
 from mate.geometry import clip_norm
@@ -63,23 +63,127 @@ class ActionAndPolicyTests(unittest.TestCase):
         ratio = torch.exp(reevaluated.log_prob - sampled.log_prob)
         self.assertTrue(torch.allclose(ratio, torch.ones_like(ratio), atol=1e-6))
 
-        loss = -reevaluated.log_prob.mean() + 0.5 * reevaluated.value.square().mean()
+        # The actor owns no value head any more: the whole backward pass comes from the
+        # policy gradient, and it must still reach the scheduler.
+        self.assertIsNone(reevaluated.value)
+        loss = -reevaluated.log_prob.mean()
         loss.backward()
         self.assertIsNotNone(policy.scheduler.edge_mlp[0].weight.grad)
         self.assertGreater(float(policy.scheduler.edge_mlp[0].weight.grad.abs().sum()), 0.0)
         self.assertIsNotNone(policy.policy_head.weight.grad)
         self.assertIsNotNone(policy.movement_head.weight.grad)
 
-    def test_gae_does_not_bootstrap_after_collision_done(self) -> None:
+    def test_gae_does_not_bootstrap_after_termination(self) -> None:
         rewards = torch.tensor([[[1.0]], [[2.0]]])
         values = torch.zeros_like(rewards)
-        dones = torch.tensor([[[False]], [[True]]])
+        terminations = torch.tensor([[[False]], [[True]]])
         last_values = torch.tensor([[100.0]])
         advantages, returns = compute_gae(
-            rewards, values, dones, last_values, gamma=1.0, gae_lambda=1.0
+            rewards, values, terminations, last_values, gamma=1.0, gae_lambda=1.0
         )
         self.assertTrue(torch.equal(advantages, torch.tensor([[[3.0]], [[2.0]]])))
         self.assertTrue(torch.equal(returns, advantages))
+
+    def test_gae_bootstraps_time_limit_truncation_with_final_value(self) -> None:
+        rewards = torch.tensor([[[1.0]]])
+        values = torch.zeros_like(rewards)
+        terminations = torch.tensor([[[False]]])
+        truncations = torch.tensor([[[True]]])
+        bootstrap_values = torch.tensor([[10.0]])
+        # The post-reset value stored in ``last_values`` must be ignored: the truncated
+        # step bootstraps from the final observation value instead.
+        last_values = torch.tensor([[999.0]])
+        advantages, _ = compute_gae(
+            rewards,
+            values,
+            terminations,
+            last_values,
+            gamma=1.0,
+            gae_lambda=1.0,
+            truncations=truncations,
+            bootstrap_values=bootstrap_values,
+        )
+        self.assertTrue(torch.equal(advantages, torch.tensor([[[11.0]]])))
+
+    def test_gae_broadcasts_per_environment_flags_to_agents(self) -> None:
+        # Episode boundaries are per environment, rewards are per agent: the env hands out
+        # (steps, envs) flags and the rollout is (steps, envs, agents).
+        rewards = torch.tensor([[[1.0, 1.0]], [[2.0, 2.0]]])
+        values = torch.zeros_like(rewards)
+        terminations = torch.tensor([[False], [True]])
+        advantages, _ = compute_gae(
+            rewards,
+            values,
+            terminations,
+            torch.full((1, 2), 100.0),
+            gamma=1.0,
+            gae_lambda=1.0,
+        )
+        self.assertTrue(torch.allclose(advantages[1], torch.full((1, 2), 2.0)))
+        self.assertTrue(torch.allclose(advantages[0], torch.full((1, 2), 3.0)))
+
+
+class ReturnScalerTests(unittest.TestCase):
+    def test_incremental_welford_matches_the_batch_standard_deviation(self) -> None:
+        scaler = ReturnScaler()
+        sample = torch.tensor([100.0, 200.0, 300.0, 600.0])
+        expected_std = float(sample.std(unbiased=False))
+        scaler.update(sample[:2])
+        scaler.update(sample[2:])
+        self.assertAlmostEqual(scaler.std, expected_std, places=4)
+        self.assertAlmostEqual(scaler.scale(), 1.0 / expected_std, places=6)
+        self.assertAlmostEqual(scaler.mean, float(sample.mean()), places=9)
+
+        restored = ReturnScaler()
+        restored.load_state_dict(scaler.state_dict())
+        self.assertAlmostEqual(restored.scale(), scaler.scale(), places=12)
+        self.assertAlmostEqual(restored.mean, scaler.mean, places=9)
+
+    def test_scale_is_bounded_before_any_episode_finishes(self) -> None:
+        scaler = ReturnScaler()
+        self.assertEqual(scaler.scale(), 1.0)
+        scaler.update(torch.empty(0))
+        self.assertEqual(scaler.count, 0)
+        scaler.update(torch.tensor([5.0, 5.0, 5.0]))
+        self.assertEqual(scaler.std, 0.0)
+        self.assertEqual(scaler.scale(), 1.0)  # floored by min_std, never amplified
+
+
+class TrackingProgressTests(unittest.TestCase):
+    def test_psi_m_is_the_paper_value(self) -> None:
+        self.assertEqual(make_env().checking_step_threshold, 40)
+
+    def test_short_attempt_is_judged_against_the_budget_it_had(self) -> None:
+        env = make_env()
+        # One finished attempt that only existed for 20 steps and tracked 12 of them.
+        env.total_tracked_steps[0, 0] = 12
+        env.attempt_budget_steps[0] = 20
+        # The in-flight attempt: 5 steps old, covered in 3 of them.
+        env.active_tracking_tasks[0, 0] = True
+        env.current_tracked_steps[0, 0] = 3
+        env.task_elapsed_steps[0, 0] = 5
+        env._update_tracking_progress()
+        self.assertAlmostEqual(float(env.tracking_progress[0]), 15.0 / 25.0, places=6)
+
+    def test_fully_tracked_short_attempt_reaches_one(self) -> None:
+        env = make_env()
+        # 8 steps of exposure, all tracked, then the transport ended the attempt.
+        env.total_tracked_steps[0, 0] = 8
+        env.attempt_budget_steps[0] = 8
+        env._update_tracking_progress()
+        self.assertAlmostEqual(float(env.tracking_progress[0]), 1.0, places=6)
+        # The old ``attempts * Psi_m`` denominator would have reported 8 / 40 here.
+        self.assertGreater(float(env.tracking_progress[0]), 8.0 / 40.0)
+
+    def test_attempt_budget_is_capped_at_psi_m(self) -> None:
+        env = make_env()
+        env.total_tracked_steps[0, 0] = 40
+        env.attempt_budget_steps[0] = 40
+        env.active_tracking_tasks[0, 0] = True
+        env.current_tracked_steps[0, 0] = 5
+        env.task_elapsed_steps[0, 0] = 90  # an active task can outlive Psi_m
+        env._update_tracking_progress()
+        self.assertAlmostEqual(float(env.tracking_progress[0]), 45.0 / 80.0, places=6)
 
 
 class SweptCollisionTests(unittest.TestCase):
@@ -100,7 +204,7 @@ class SweptCollisionTests(unittest.TestCase):
         )
         self.assertAlmostEqual(float(entry.item()), 0.25, places=6)
 
-    def test_obstacle_contact_stops_all_cameras_at_first_impact(self) -> None:
+    def test_obstacle_contact_stops_only_the_contacting_camera(self) -> None:
         positions = self.positions()
         positions[0, 0] = torch.tensor([0.0, 0.0])
         set_camera_positions(self.env, positions)
@@ -108,13 +212,61 @@ class SweptCollisionTests(unittest.TestCase):
         self.env.obstacle_radius[0, 0] = 10.0
         steps = torch.zeros_like(self.env.camera_location)
         steps[0, 0] = torch.tensor([20.0, 0.0])
+        # Camera 1 is commanded a full step and must not be frozen by camera 0's contact.
+        steps[0, 1] = torch.tensor([20.0, 0.0])
 
         result = self.env._move_cameras(steps)
         self.assertTrue(bool(result['collision'][0]))
         self.assertTrue(bool(result['collision_obstacle'][0]))
         self.assertAlmostEqual(float(result['collision_time'][0]), 0.5, places=5)
         self.assertTrue(torch.allclose(self.env.camera_location[0, 0], torch.tensor([10.0, 0.0])))
-        self.assertTrue(torch.allclose(self.env.camera_location[0, 1:], positions[0, 1:]))
+        self.assertTrue(
+            torch.allclose(
+                self.env.camera_location[0, 1], positions[0, 1] + torch.tensor([20.0, 0.0])
+            )
+        )
+        self.assertTrue(torch.allclose(self.env.camera_location[0, 2:], positions[0, 2:]))
+        self.assertTrue(bool(result['agent_collision'][0, 0]))
+        self.assertFalse(bool(result['agent_collision'][0, 1]))
+
+    def test_moving_camera_is_stopped_by_an_already_halted_teammate(self) -> None:
+        positions = self.positions()
+        positions[0, 0] = torch.tensor([0.0, 0.0])
+        # Approach from the perpendicular axis so camera 1 cannot reach the obstacle itself.
+        positions[0, 1] = torch.tensor([10.0, 150.0])
+        set_camera_positions(self.env, positions)
+        self.env.obstacle_location[0, 0] = torch.tensor([60.0, 0.0])
+        self.env.obstacle_radius[0, 0] = 10.0
+        steps = torch.zeros_like(self.env.camera_location)
+        steps[0, 0] = torch.tensor([100.0, 0.0])
+        steps[0, 1] = torch.tensor([0.0, -100.0])
+
+        result = self.env._move_cameras(steps)
+        # Camera 0 halts on the obstacle at t = 0.1 (surface contact at x = 10), then camera 1,
+        # still moving, runs into the halted camera at t = 0.7.
+        self.assertAlmostEqual(float(result['collision_time'][0]), 0.1, places=5)
+        self.assertTrue(bool(result['agent_collision'][0, 0]))
+        self.assertTrue(bool(result['agent_collision'][0, 1]))
+        self.assertEqual(int(result['collision_count'][0]), 2)
+        self.assertTrue(torch.allclose(self.env.camera_location[0, 0], torch.tensor([10.0, 0.0])))
+        self.assertTrue(
+            torch.allclose(self.env.camera_location[0, 1], torch.tensor([10.0, 80.0]), atol=1e-4)
+        )
+
+        permutation = torch.tensor([2, 0, 3, 1])
+        permuted_env = make_env()
+        set_camera_positions(permuted_env, positions[:, permutation])
+        permuted_env.obstacle_location[0, 0] = torch.tensor([60.0, 0.0])
+        permuted_env.obstacle_radius[0, 0] = 10.0
+        permuted = permuted_env._move_cameras(steps[:, permutation])
+        self.assertAlmostEqual(
+            float(permuted['collision_time'][0]), float(result['collision_time'][0]), places=6
+        )
+        self.assertEqual(int(permuted['collision_count'][0]), int(result['collision_count'][0]))
+        inverse = torch.argsort(permutation)
+        self.assertTrue(
+            torch.allclose(permuted_env.camera_location[:, inverse], self.env.camera_location)
+        )
 
     def test_pairwise_crossing_is_simultaneous_and_order_independent(self) -> None:
         positions = torch.tensor(
@@ -148,7 +300,7 @@ class SweptCollisionTests(unittest.TestCase):
             torch.allclose(permuted_env.camera_location[:, inverse], self.env.camera_location)
         )
 
-    def test_boundary_crossing_is_collision_and_target_overlap_is_not(self) -> None:
+    def test_boundary_crossing_clamps_without_contact(self) -> None:
         boundary = TERRAIN_SIZE - self.env.config.camera_radius
         positions = self.positions()
         positions[0, 0] = torch.tensor([boundary - 10.0, 0.0])
@@ -156,7 +308,8 @@ class SweptCollisionTests(unittest.TestCase):
         steps = torch.zeros_like(positions)
         steps[0, 0, 0] = 20.0
         result = self.env._move_cameras(steps)
-        self.assertTrue(bool(result['collision_boundary'][0]))
+        self.assertTrue(bool(result['boundary_crossing'][0]))
+        self.assertFalse(bool(result['collision'][0]))
         self.assertAlmostEqual(float(self.env.camera_location[0, 0, 0]), boundary, places=4)
 
         positions = self.positions()
@@ -170,7 +323,7 @@ class SweptCollisionTests(unittest.TestCase):
         self.assertFalse(bool(result['collision'][0]))
         self.assertTrue(torch.allclose(self.env.camera_location[0, 0], torch.tensor([20.0, 0.0])))
 
-    def test_collision_terminates_only_affected_parallel_environment(self) -> None:
+    def test_contact_penalises_without_terminating_the_episode(self) -> None:
         env = make_env(num_envs=2, auto_reset=True)
         positions = self.positions().expand(2, -1, -1).clone()
         positions[0, 0] = torch.tensor([0.0, 0.0])
@@ -184,15 +337,91 @@ class SweptCollisionTests(unittest.TestCase):
         target_action = torch.zeros(2, env.num_targets, 2)
 
         _, (team_reward, _), done, info = env.step((camera_action, target_action))
-        self.assertTrue(bool(done[0]))
-        self.assertFalse(bool(done[1]))
+        self.assertFalse(bool(done[0]))
+        self.assertFalse(bool(info['terminated'][0]))
+        self.assertFalse(bool(info['truncated'][0]))
         self.assertTrue(bool(info['collision'][0]))
         self.assertFalse(bool(info['collision'][1]))
-        self.assertEqual(float(info['collision_penalty'][0]), -10.0)
+        # The contact is charged to camera 0 only. It halts on the obstacle surface, so the
+        # clearance well is saturated as well.
+        self.assertAlmostEqual(
+            float(info['agent_hit_cost'][0, 0]), env.collision_hit_cost, places=6
+        )
+        self.assertAlmostEqual(
+            float(info['agent_clearance_cost'][0, 0]), env.clearance_cost_weight, places=6
+        )
+        self.assertTrue(torch.allclose(info['agent_safety_cost'][0, 1:], torch.zeros(3)))
+        self.assertAlmostEqual(
+            float(info['collision_penalty'][0]),
+            -float(info['agent_safety_cost'][0].mean()),
+            places=6,
+        )
         self.assertEqual(float(info['collision_penalty'][1]), 0.0)
         self.assertTrue(torch.allclose(team_reward - info['task_reward'], info['collision_penalty']))
-        self.assertIn('final_observation', info)
+        self.assertNotIn('final_observation', info)
         self.assertEqual(int(info['collision_step'][0]), 1)
+
+
+class SafetyCostTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.env = make_env()
+        self.no_collision = torch.zeros(1, 4, dtype=torch.bool)
+        self.no_overflow = torch.zeros(1, 4)
+
+    def _costs(self):
+        return self.env._compute_safety_costs(
+            {'agent_collision': self.no_collision, 'agent_boundary_overflow': self.no_overflow}
+        )
+
+    def test_first_contact_pulses_and_sticking_is_cheaper(self) -> None:
+        collision = torch.zeros(1, 4, dtype=torch.bool)
+        collision[0, 0] = True
+        info = {'agent_collision': collision, 'agent_boundary_overflow': self.no_overflow}
+
+        first = self.env._compute_safety_costs(info)
+        self.assertAlmostEqual(
+            float(first['agent_hit_cost'][0, 0]), self.env.collision_hit_cost, places=6
+        )
+        self.assertEqual(float(first['agent_hit_cost'][0, 1]), 0.0)
+
+        second = self.env._compute_safety_costs(info)
+        self.assertAlmostEqual(
+            float(second['agent_hit_cost'][0, 0]), self.env.collision_stick_cost, places=6
+        )
+
+        # A fresh episode must not inherit the previous contact state.
+        self.env._reset_rows(torch.tensor([0]))
+        again = self.env._compute_safety_costs(info)
+        self.assertAlmostEqual(
+            float(again['agent_hit_cost'][0, 0]), self.env.collision_hit_cost, places=6
+        )
+
+    def test_clearance_cost_is_a_bounded_well(self) -> None:
+        margin = self.env.clearance_safe_margin
+        weight = self.env.clearance_cost_weight
+        radius = self.env.config.camera_radius
+        positions = torch.tensor(
+            [[[-500.0, -500.0], [500.0, -500.0], [-500.0, 500.0], [500.0, 500.0]]]
+        )
+        self.env.obstacle_location[0, 0] = torch.tensor([0.0, 0.0])
+        self.env.obstacle_radius[0, 0] = 10.0
+
+        def clearance(gap: float) -> float:
+            positions[0, 0] = torch.tensor([-(radius + 10.0 + gap), 0.0])
+            set_camera_positions(self.env, positions)
+            return float(self._costs()['agent_clearance_cost'][0, 0])
+
+        self.assertEqual(clearance(margin), 0.0)
+        self.assertEqual(clearance(margin + 25.0), 0.0)
+        self.assertAlmostEqual(clearance(margin / 2.0), weight * 0.25, places=6)
+        # Contact: the well saturates instead of exploding with the numerical error.
+        self.assertAlmostEqual(clearance(0.0), weight, places=6)
+        # Strictly monotone inside the band, and it never leaves [0, w_clear].
+        values = [clearance(gap) for gap in (5.0, 15.0, 30.0, 35.0)]
+        self.assertEqual(values, sorted(values, reverse=True))
+        for value in values:
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLessEqual(value, weight + 1e-6)
 
 
 if __name__ == '__main__':

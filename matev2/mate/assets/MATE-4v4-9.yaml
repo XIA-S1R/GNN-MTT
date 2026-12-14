@@ -2,6 +2,7 @@ name: MultiAgentTracking(4v4, 9)
 max_episode_steps: 800
 num_cargoes_per_target: 80
 high_capacity_target_split: 0.
+abnormal_probability: 1.0
 targets_start_with_cargoes: false
 bounty_factor: 1.0
 shuffle_entities: false

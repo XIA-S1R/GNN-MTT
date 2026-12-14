@@ -5,17 +5,44 @@ import unittest
 import torch
 from torch import nn
 
-from mate.algorithms.model import PolicyOutput
-from mate.algorithms.ppo import PPOTrainer
+from mate.algorithms.model import (
+    CentralizedCritic,
+    CommunicationPolicy,
+    CriticOutput,
+    GraphScheduler,
+    MaskedSelfAttention,
+    PolicyOutput,
+)
+from mate.algorithms.ppo import PPOTrainer, ValueNorm
+from mate.config import load_config
 from mate.multicamera import TorchMultiCamera
+
+
+class ZeroCritic(nn.Module):
+    """Critic stub returning V = 0, so advantage arithmetic stays analytically checkable."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.anchor = nn.Parameter(torch.zeros(()))
+
+    def initial_hidden(self, batch_size, agents, *, device=None, dtype=None):
+        return None
+
+    def forward(self, state, observation, hidden=None, *, reset_mask=None):
+        batch, agents = observation.shape[:2]
+        value = torch.zeros(
+            batch, agents, 2, device=observation.device, dtype=observation.dtype
+        ) + self.anchor  # keeps a grad_fn so the critic loss can still backprop
+        return CriticOutput(value=value, next_hidden=None)
 
 
 class FixedMovementPolicy(nn.Module):
     """Test policy that sends every camera one grid step in +x."""
 
-    def __init__(self) -> None:
+    def __init__(self, edge_prob_value: float = 0.0) -> None:
         super().__init__()
         self.anchor = nn.Parameter(torch.zeros(()))
+        self.edge_prob_value = float(edge_prob_value)
 
     def initial_hidden(self, batch_size, agents, *, device=None, dtype=None):
         return torch.zeros(batch_size, agents, 128, device=device, dtype=dtype)
@@ -33,8 +60,10 @@ class FixedMovementPolicy(nn.Module):
         action = torch.empty(batch, agents, 2, device=observation.device, dtype=torch.int64)
         action[..., 0] = 12  # zero pan and zoom
         action[..., 1] = 14  # +camera_step_size in x, zero in y
-        graph = torch.eye(agents, device=observation.device, dtype=observation.dtype)
-        graph = graph.unsqueeze(0).expand(batch, -1, -1)
+        # No self-loop: GraphScheduler emits a strictly off-diagonal adjacency matrix.
+        graph = torch.zeros(
+            batch, agents, agents, device=observation.device, dtype=observation.dtype
+        )
         if gumbel_noise is None:
             gumbel_noise = torch.zeros(
                 batch, agents * (agents - 1), 2, device=observation.device
@@ -42,11 +71,16 @@ class FixedMovementPolicy(nn.Module):
         next_hidden = torch.zeros(
             batch, agents, 128, device=observation.device, dtype=observation.dtype
         ) + self.anchor * 0.0
+        log_prob = torch.zeros(batch, agents, device=observation.device) + self.anchor * 0.0
         return PolicyOutput(
             action=action,
-            log_prob=torch.zeros(batch, agents, device=observation.device) + self.anchor * 0.0,
+            log_prob=log_prob,
+            log_prob_pan_zoom=log_prob * 0.5,
+            log_prob_movement=log_prob * 0.5,
             entropy=torch.zeros(batch, agents, device=observation.device),
-            value=torch.zeros(batch, agents, 1, device=observation.device) + self.anchor * 0.0,
+            entropy_pan_zoom=torch.zeros(batch, agents, device=observation.device),
+            entropy_movement=torch.zeros(batch, agents, device=observation.device),
+            value=torch.zeros(batch, agents, 2, device=observation.device) + self.anchor * 0.0,
             next_hidden=next_hidden,
             graph=graph,
             graph_density=torch.zeros(batch, device=observation.device),
@@ -55,6 +89,29 @@ class FixedMovementPolicy(nn.Module):
             graph_features=torch.zeros(batch, agents, 256, device=observation.device),
             gumbel_noise=gumbel_noise,
             logits=torch.zeros(batch, agents, 2, 25, device=observation.device),
+            edge_prob_mean=torch.full(
+                (batch,), self.edge_prob_value, device=observation.device
+            ),
+        )
+
+
+    def evaluate_actions(
+        self,
+        observation,
+        actions,
+        hidden=None,
+        *,
+        reset_mask=None,
+        gumbel_noise=None,
+    ):
+        """Deterministic re-evaluation used by the PPO update; log-probs are constant."""
+
+        return self.forward(
+            observation,
+            hidden,
+            reset_mask=reset_mask,
+            deterministic=True,
+            gumbel_noise=gumbel_noise,
         )
 
 
@@ -84,15 +141,440 @@ class TrainingRewardPathTests(unittest.TestCase):
             return env.observation_pipeline(camera_observation)
 
         env.reset = reset_with_collision_geometry
-        trainer = PPOTrainer(FixedMovementPolicy(), env)
+        captured = {}
+        original_step = env.step
+
+        def recording_step(action):
+            result = original_step(action)
+            captured['info'] = result[3]
+            return result
+
+        env.step = recording_step
+        trainer = PPOTrainer(FixedMovementPolicy(), env, critic=ZeroCritic())
         rollout = trainer.collect_rollout(steps=1)
 
+        info = captured['info']
+        w_hit = env.env.collision_hit_cost
+        w_clear = env.env.clearance_cost_weight
         self.assertTrue(bool(rollout.collisions[0, 0]))
         self.assertTrue(bool(rollout.obstacle_collisions[0, 0]))
-        self.assertTrue(bool(rollout.dones[0, 0].all()))
-        self.assertTrue(torch.equal(rollout.rewards[0, 0], torch.full((4,), -10.0)))
-        self.assertTrue(torch.equal(rollout.advantages[0, 0], torch.full((4,), -10.0)))
-        self.assertTrue(torch.equal(rollout.returns[0, 0], torch.full((4,), -10.0)))
+        # Contacts no longer end the episode: the step is a dense penalty inside it.
+        self.assertFalse(bool(rollout.dones[0, 0].any()))
+        self.assertFalse(bool(rollout.terminations[0, 0]))
+        self.assertFalse(bool(rollout.truncations[0, 0]))
+        # The contact is charged to the agent that made it and to nobody else. It halts on the
+        # obstacle surface, so it also saturates the clearance well (gap = 0 -> w_clear).
+        safety = rollout.safety_costs[0, 0]
+        self.assertAlmostEqual(float(safety[0]), w_hit + w_clear, places=6)
+        self.assertTrue(torch.allclose(safety[1:], torch.zeros(3)))
+        self.assertAlmostEqual(float(info['agent_hit_cost'][0, 0]), w_hit, places=6)
+        self.assertAlmostEqual(float(info['agent_clearance_cost'][0, 0]), w_clear, places=6)
+        self.assertTrue(torch.allclose(info['agent_safety_cost'][0, 1:], torch.zeros(3)))
+        # The legacy team-level penalty is just the mean of the per-agent cost.
+        self.assertAlmostEqual(
+            float(info['collision_penalty'][0]),
+            -float(info['agent_safety_cost'][0].mean()),
+            places=6,
+        )
+        scale = rollout.reward_scale
+        self.assertEqual(float(scale), 1.0)  # no episode finished yet
+        self.assertTrue(
+            torch.allclose(rollout.task_rewards[0, 0], info['task_rewards'][0] * scale)
+        )
+        self.assertTrue(torch.allclose(rollout.safety_costs[0, 0], info['agent_safety_cost'][0]))
+        self.assertTrue(
+            torch.allclose(
+                rollout.rewards[0, 0],
+                rollout.task_rewards[0, 0] - rollout.safety_costs[0, 0],
+            )
+        )
+        # This stub critic returns V = 0 and the step is non-terminal, so each channel's
+        # advantage equals its own scaled signal of that single step.
+        self.assertTrue(torch.allclose(rollout.task_advantages[0, 0], rollout.task_rewards[0, 0]))
+        self.assertTrue(torch.allclose(rollout.cost_advantages[0, 0], rollout.safety_costs[0, 0]))
+        self.assertTrue(torch.allclose(rollout.returns[0, 0], rollout.rewards[0, 0]))
+        # Only the contacting agent's movement advantage is pushed down; the teammates keep the
+        # task advantage because their cost advantage is zero.
+        adv_mov = (
+            rollout.task_advantages[0, 0]
+            - trainer.cost_advantage_weight * rollout.cost_advantages[0, 0]
+        )
+        self.assertLess(float(adv_mov[0]), float(adv_mov[1]))
+
+
+class ReturnNormalizationTests(unittest.TestCase):
+    def test_rewards_are_scaled_and_stats_stay_in_raw_units(self) -> None:
+        # Two-step episodes keep the test cheap while still producing completed returns.
+        config = load_config('MATE-4v8-9.yaml', max_episode_steps=2)
+        env = TorchMultiCamera(config, num_envs=4, device='cpu', seed=11)
+        raw_net, raw_task, raw_cost = [], [], []
+        original_step = env.step
+
+        def recording_step(action):
+            result = original_step(action)
+            info = result[3]
+            raw_net.append(result[1].mean(dim=-1).clone())
+            raw_task.append(info['task_rewards'].mean(dim=-1).clone())
+            raw_cost.append(info['agent_safety_cost'].mean(dim=-1).clone())
+            return result
+
+        env.step = recording_step
+        trainer = PPOTrainer(FixedMovementPolicy(), env, critic=ZeroCritic())
+        rollout = trainer.collect_rollout(steps=2)
+        stats = trainer.update(rollout)
+
+        net = torch.stack(raw_net)
+        task = torch.stack(raw_task)
+        cost = torch.stack(raw_cost)
+        scale = rollout.reward_scale
+        self.assertEqual(float(scale), 1.0)  # raw physical units; reward scaling is retired
+        self.assertEqual(trainer.return_scaler.count, 4)  # four finished episodes
+        self.assertAlmostEqual(float(stats['reward_scale']), 1.0, places=12)
+        # The task signal stays team-shared; the safety cost is the only per-agent component.
+        self.assertTrue(
+            torch.allclose(rollout.task_rewards, rollout.task_rewards[..., :1].expand_as(rollout.task_rewards))
+        )
+        self.assertTrue(torch.allclose(rollout.task_rewards.mean(dim=-1), task * scale, atol=1e-6))
+        self.assertTrue(torch.allclose(rollout.safety_costs.mean(dim=-1), cost * scale, atol=1e-6))
+        self.assertTrue(torch.allclose(rollout.rewards.mean(dim=-1), net * scale, atol=1e-6))
+        # ``mean_reward`` and channel totals are divided back into raw units for logging and swanlab,
+        # while the cost breakdowns are already stored in raw units.
+        self.assertAlmostEqual(stats['mean_reward'], float(net.mean()), places=4)
+        self.assertAlmostEqual(stats['mean_task_reward'], float(task.mean()), places=4)
+        self.assertAlmostEqual(stats['mean_safety_cost'], float(cost.mean()), places=4)
+        self.assertAlmostEqual(
+            stats['mean_hit_cost'] + stats['mean_clearance_cost'] + stats['mean_boundary_cost'],
+            stats['mean_safety_cost'],
+            places=5,
+        )
+        self.assertGreaterEqual(stats['return_std'], 0.0)
+
+
+class CommunicationBudgetTests(unittest.TestCase):
+    """Dual ascent on the expected off-diagonal graph density."""
+
+    def _trainer(
+        self,
+        edge_prob_value: float,
+        *,
+        budget: float,
+        lr: float = 0.1,
+        max_lambda: float = 5.0,
+        warmup: int = 0,
+    ) -> PPOTrainer:
+        config = load_config('MATE-4v8-9.yaml', max_episode_steps=2)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=7)
+        return PPOTrainer(
+            FixedMovementPolicy(edge_prob_value=edge_prob_value),
+            env,
+            comm_budget=budget,
+            comm_lambda_lr=lr,
+            comm_lambda_max=max_lambda,
+            comm_warmup_iterations=warmup,
+        )
+
+    def test_lambda_rises_when_density_exceeds_budget(self) -> None:
+        trainer = self._trainer(1.0, budget=0.5)
+        stats = trainer.update(trainer.collect_rollout(steps=2))
+        self.assertAlmostEqual(trainer.comm_lambda, 0.05, places=6)
+        self.assertAlmostEqual(stats['comm_violation'], 0.5, places=6)
+        self.assertAlmostEqual(stats['expected_density'], 1.0, places=6)
+        self.assertAlmostEqual(stats['rollout_expected_density'], 1.0, places=6)
+
+    def test_lambda_is_clipped_at_zero_below_budget(self) -> None:
+        trainer = self._trainer(0.1, budget=0.5)
+        trainer.update(trainer.collect_rollout(steps=2))
+        self.assertEqual(trainer.comm_lambda, 0.0)
+
+    def test_lambda_saturates_and_waits_for_warmup(self) -> None:
+        trainer = self._trainer(1.0, budget=0.0, lr=10.0, max_lambda=0.5, warmup=2)
+        for _ in range(2):
+            trainer.update(trainer.collect_rollout(steps=2))
+            self.assertEqual(trainer.comm_lambda, 0.0)  # warmup holds lambda at zero
+        trainer.update(trainer.collect_rollout(steps=2))
+        self.assertAlmostEqual(trainer.comm_lambda, 0.5, places=6)
+
+    def test_budget_term_is_disabled_by_default(self) -> None:
+        config = load_config('MATE-4v8-9.yaml', max_episode_steps=2)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=7)
+        trainer = PPOTrainer(FixedMovementPolicy(), env, critic=ZeroCritic())
+        self.assertIsNone(trainer.comm_budget)
+        trainer.update(trainer.collect_rollout(steps=2))
+        self.assertEqual(trainer.comm_lambda, 0.0)
+
+    def test_comm_loss_brakes_at_zero_when_density_is_within_budget(self) -> None:
+        trainer_ok = self._trainer(0.2, budget=0.5)
+        trainer_ok.comm_lambda = 1.0
+        stats_ok = trainer_ok.update(trainer_ok.collect_rollout(steps=2))
+        self.assertEqual(stats_ok['comm_loss'], 0.0)
+
+        trainer_over = self._trainer(0.8, budget=0.5)
+        trainer_over.comm_lambda = 1.0
+        stats_over = trainer_over.update(trainer_over.collect_rollout(steps=2))
+        self.assertAlmostEqual(stats_over['comm_loss'], 0.3, places=6)
+
+    def test_scheduler_uses_separate_lower_learning_rate(self) -> None:
+        config = load_config('MATE-4v8-9.yaml', max_episode_steps=2)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=7)
+        policy = CommunicationPolicy(env.observation_dim, hidden_dim=16, gat_dim=16, action_dim=25)
+        trainer = PPOTrainer(policy, env, learning_rate=5e-3, scheduler_lr=2e-4)
+        self.assertEqual(len(trainer.optimizer.param_groups), 2)
+        self.assertAlmostEqual(trainer.optimizer.param_groups[0]['lr'], 5e-3)
+        self.assertAlmostEqual(trainer.optimizer.param_groups[1]['lr'], 2e-4)
+        self.assertEqual(
+            [id(p) for p in trainer.optimizer.param_groups[1]['params']],
+            [id(p) for p in policy.scheduler.parameters()],
+        )
+
+    def test_expected_density_gradient_only_reaches_the_edge_scorer(self) -> None:
+        scheduler = GraphScheduler(node_features=8, hidden_features=16)
+        features = torch.randn(2, 4, 8, requires_grad=True)
+        _, _, edge_prob_mean = scheduler(features, deterministic=True)
+        edge_prob_mean.mean().backward()
+        self.assertIsNone(features.grad)
+        for parameter in scheduler.edge_mlp.parameters():
+            self.assertIsNotNone(parameter.grad)
+            self.assertGreater(float(parameter.grad.abs().sum()), 0.0)
+
+    def test_expected_density_is_a_probability_in_unit_interval(self) -> None:
+        scheduler = GraphScheduler(node_features=8, hidden_features=16)
+        features = torch.randn(3, 4, 8)
+        graph, _, edge_prob_mean = scheduler(features)
+        self.assertEqual(tuple(edge_prob_mean.shape), (3,))
+        self.assertTrue(bool((edge_prob_mean >= 0.0).all()))
+        self.assertTrue(bool((edge_prob_mean <= 1.0).all()))
+        # The hard density of a single draw cannot exceed one either.
+        off = graph * (1.0 - torch.eye(4))
+        self.assertTrue(bool((off.sum(dim=(-1, -2)) / 12.0 <= 1.0).all()))
+
+
+class G2ANetAggregationTests(unittest.TestCase):
+    """Masked aggregation: no self-loop, no renormalisation, no exploding / dead edge gradient."""
+
+    def _aggregator(self) -> MaskedSelfAttention:
+        torch.manual_seed(0)
+        return MaskedSelfAttention(16, key_features=16)
+
+    def test_scheduler_never_emits_a_self_loop(self) -> None:
+        scheduler = GraphScheduler(node_features=8, hidden_features=16)
+        graph, _, _ = scheduler(torch.randn(2, 4, 8), deterministic=True)
+        diagonal = torch.diagonal(graph, dim1=-2, dim2=-1)
+        self.assertTrue(torch.allclose(diagonal, torch.zeros_like(diagonal)))
+
+    def test_isolated_agent_gets_a_zero_message_and_a_bounded_edge_gradient(self) -> None:
+        aggregator = self._aggregator()
+        hidden = torch.randn(2, 4, 16, requires_grad=True)
+        graph = torch.zeros(2, 4, 4, requires_grad=True)
+        message = aggregator(hidden, graph)
+        # Disconnected means "no teammate information", not "a renormalised self message".
+        self.assertTrue(torch.allclose(message, torch.zeros_like(message)))
+        message.sum().backward()
+        self.assertIsNotNone(graph.grad)
+        # The old ``/ normalizer.clamp_min(1e-8)`` produced ~1e8 here; the plain product stays
+        # proportional to the attention coefficients.
+        self.assertLess(float(graph.grad.abs().max()), 1e2)
+        self.assertGreater(float(graph.grad.abs().sum()), 0.0)
+
+    def test_single_neighbour_keeps_query_and_key_gradients(self) -> None:
+        aggregator = self._aggregator()
+        hidden = torch.randn(1, 4, 16)
+        graph = torch.zeros(1, 4, 4)
+        graph[0, 0, 1] = 1.0
+        message = aggregator(hidden, graph)
+        # A single incoming edge must not be renormalised to a constant weight of 1.
+        self.assertGreater(float(message.abs().sum()), 0.0)
+        message.sum().backward()
+        self.assertIsNotNone(aggregator.query.weight.grad)
+        self.assertGreater(float(aggregator.query.weight.grad.abs().sum()), 0.0)
+        self.assertIsNotNone(aggregator.key.weight.grad)
+        self.assertGreater(float(aggregator.key.weight.grad.abs().sum()), 0.0)
+
+
+class SplitHeadTests(unittest.TestCase):
+    """The two policy heads and the two critic outputs are credited independently."""
+
+    def test_policy_heads_are_credit_isolated(self) -> None:
+        torch.manual_seed(3)
+        policy = CommunicationPolicy(12, hidden_dim=16, gat_dim=16, key_dim=16)
+        observation = torch.randn(1, 4, 12)
+        output = policy(observation)
+
+        def total_grad(parameter) -> float:
+            # ``logits`` is a stack of the two heads, so the other head receives a structurally
+            # zero gradient rather than ``None``; either way nothing must flow into it.
+            return 0.0 if parameter.grad is None else float(parameter.grad.abs().sum())
+
+        (-output.log_prob_pan_zoom.mean()).backward()
+        self.assertGreater(total_grad(policy.policy_head.weight), 0.0)
+        self.assertEqual(total_grad(policy.movement_head.weight), 0.0)
+
+        policy.zero_grad(set_to_none=True)
+        output = policy(observation)
+        (-output.log_prob_movement.mean()).backward()
+        self.assertGreater(total_grad(policy.movement_head.weight), 0.0)
+        self.assertEqual(total_grad(policy.policy_head.weight), 0.0)
+
+    def test_centralized_critic_separates_task_and_cost_gradients(self) -> None:
+        torch.manual_seed(3)
+        critic = CentralizedCritic(state_dim=20, observation_dim=12, hidden_dim=16)
+        state = torch.randn(2, 20)
+        observation = torch.randn(2, 4, 12)
+
+        def total_grad(parameter) -> float:
+            return 0.0 if parameter.grad is None else float(parameter.grad.abs().sum())
+
+        output = critic(state, observation)
+        self.assertEqual(tuple(output.value.shape), (2, 4, 2))
+        output.value[..., 0].sum().backward()
+        self.assertGreater(total_grad(critic.task_head.weight), 0.0)
+        self.assertEqual(total_grad(critic.cost_head.weight), 0.0)
+        # V_task is a team value: identical for every agent of the same environment.
+        task_values = output.value[..., 0]
+        self.assertTrue(
+            torch.allclose(task_values, task_values.mean(dim=-1, keepdim=True).expand_as(task_values))
+        )
+
+        critic.zero_grad(set_to_none=True)
+        output = critic(state, observation)
+        output.value[..., 1].sum().backward()
+        self.assertGreater(total_grad(critic.cost_head.weight), 0.0)
+        self.assertEqual(total_grad(critic.task_head.weight), 0.0)
+
+    def test_critic_gradients_never_reach_the_actor(self) -> None:
+        torch.manual_seed(5)
+        policy = CommunicationPolicy(12, hidden_dim=16, gat_dim=16, key_dim=16)
+        critic = CentralizedCritic(state_dim=20, observation_dim=12, hidden_dim=16)
+        state = torch.randn(2, 20)
+        observation = torch.randn(2, 4, 12)
+        critic(state, observation).value.pow(2).mean().backward()
+        for parameter in policy.parameters():
+            self.assertIsNone(parameter.grad)
+
+    def test_value_norm_survives_near_zero_variance(self) -> None:
+        norm = ValueNorm(decay=0.0, min_std=0.1)
+        norm.update(torch.zeros(16))
+        targets = norm.normalize(torch.zeros(4))
+        # Without the min_std floor a 1e-7 residue would be blown up to O(1).
+        self.assertTrue(torch.isfinite(targets).all())
+        self.assertLessEqual(float(targets.abs().max()), 1e-3)
+
+    def test_value_norm_unbiased_ema_and_round_trip(self) -> None:
+        norm = ValueNorm(decay=0.99, min_std=1e-2)
+        # Before the first update, ValueNorm acts as an identity transform.
+        self.assertEqual(norm.mean, 0.0)
+        self.assertEqual(norm.std, 1.0)
+        sample1 = torch.tensor([10.0, 20.0, 30.0, 40.0])
+        norm.update(sample1)
+        self.assertAlmostEqual(norm.mean, float(sample1.mean()), places=6)
+        self.assertAlmostEqual(norm.std, float(sample1.std(unbiased=False)), places=6)
+
+        # Adding a shifted batch captures both within-batch and between-batch variance, while
+        # keeping ~99% retention on the earlier estimate (not dropping 99% of history).
+        sample2 = torch.tensor([110.0, 120.0, 130.0, 140.0])
+        norm.update(sample2)
+        expected_mean = (
+            (0.99 * 0.01 * float(sample1.mean()) + 0.01 * float(sample2.mean()))
+            / (1.0 - 0.99 ** 2)
+        )
+        expected_sq = (
+            (0.99 * 0.01 * float(sample1.pow(2).mean()) + 0.01 * float(sample2.pow(2).mean()))
+            / (1.0 - 0.99 ** 2)
+        )
+        expected_std = (expected_sq - expected_mean ** 2) ** 0.5
+        self.assertAlmostEqual(norm.mean, expected_mean, places=5)
+        self.assertAlmostEqual(norm.std, expected_std, places=5)
+
+        restored = ValueNorm()
+        restored.load_state_dict(norm.state_dict())
+        self.assertAlmostEqual(restored.mean, norm.mean, places=10)
+        self.assertAlmostEqual(restored.std, norm.std, places=10)
+
+    def test_update_logs_expected_density_without_budget_and_handles_missing_critic(self) -> None:
+        config = load_config('MATE-4v8-9.yaml', max_episode_steps=2)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=7)
+        policy = CommunicationPolicy(env.observation_dim, hidden_dim=16, gat_dim=16, action_dim=25)
+        trainer = PPOTrainer(policy, env)
+        rollout = trainer.collect_rollout(steps=2)
+        self.assertFalse(trainer.critic.training)
+        stats = trainer.update(rollout)
+        self.assertTrue(trainer.critic.training)
+        self.assertGreater(stats['expected_density'], 0.0)
+
+        # Degraded no-critic path must not crash on value_loss.
+        trainer_no_critic = PPOTrainer(FixedMovementPolicy(edge_prob_value=0.4), env)
+        trainer_no_critic.critic = None
+        trainer_no_critic.critic_optimizer = None
+        no_critic_stats = trainer_no_critic.update(trainer_no_critic.collect_rollout(steps=2))
+        self.assertAlmostEqual(no_critic_stats['expected_density'], 0.4, places=6)
+        self.assertEqual(no_critic_stats['value_loss'], 0.0)
+
+    def test_evaluate_actions_sequence_matches_step_by_step(self) -> None:
+        torch.manual_seed(11)
+        policy = CommunicationPolicy(12, hidden_dim=16, gat_dim=16, key_dim=16, action_dim=25)
+        steps, batch, agents = 5, 3, 4
+        observations = torch.randn(steps, batch, agents, 12)
+        actions = torch.randint(0, 25, (steps, batch, agents, 2))
+        initial_hidden = torch.randn(batch, agents, 16)
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[1, 0] = True
+        dones[3, 2] = True
+        gumbel_noise = torch.randn(steps, batch, agents * (agents - 1), 2)
+
+        hidden = initial_hidden
+        previous_done = torch.zeros(batch, dtype=torch.bool)
+        step_outputs = []
+        for t in range(steps):
+            out = policy.evaluate_actions(
+                observations[t],
+                actions[t],
+                hidden,
+                reset_mask=previous_done,
+                gumbel_noise=gumbel_noise[t],
+            )
+            step_outputs.append(out)
+            hidden = out.next_hidden
+            previous_done = dones[t]
+
+        ref_loss = (
+            torch.stack([o.log_prob_pan_zoom for o in step_outputs]).mean()
+            + torch.stack([o.log_prob_movement for o in step_outputs]).mean()
+            + torch.stack([o.edge_prob_mean for o in step_outputs]).mean()
+        )
+        policy.zero_grad(set_to_none=True)
+        ref_loss.backward()
+        ref_grads = [p.grad.detach().clone() for p in policy.parameters()]
+
+        seq_out = policy.evaluate_actions_sequence(
+            observations,
+            actions,
+            initial_hidden,
+            dones=dones,
+            gumbel_noise=gumbel_noise,
+        )
+        for field in (
+            'log_prob_pan_zoom',
+            'log_prob_movement',
+            'entropy_pan_zoom',
+            'entropy_movement',
+            'graph_density',
+            'edge_prob_mean',
+        ):
+            expected = torch.stack([getattr(o, field) for o in step_outputs])
+            self.assertTrue(
+                torch.allclose(getattr(seq_out, field), expected, atol=1e-5, rtol=1e-5),
+                f'Mismatch in {field}',
+            )
+
+        seq_loss = (
+            seq_out.log_prob_pan_zoom.mean()
+            + seq_out.log_prob_movement.mean()
+            + seq_out.edge_prob_mean.mean()
+        )
+        policy.zero_grad(set_to_none=True)
+        seq_loss.backward()
+        for param, ref_grad in zip(policy.parameters(), ref_grads):
+            self.assertIsNotNone(param.grad)
+            self.assertTrue(torch.allclose(param.grad, ref_grad, atol=1e-5, rtol=1e-5))
 
 
 if __name__ == '__main__':

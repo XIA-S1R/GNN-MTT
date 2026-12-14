@@ -7,7 +7,7 @@ import torch
 from mate.config import MateConfig
 from mate.env import TorchMultiAgentTracking
 from mate.greedy import TorchGreedyTargetPolicy
-from mate.wrappers import AuxiliaryCameraRewards, ObservationPipeline
+from mate.wrappers import AuxiliaryCameraRewards, ObservationPipeline, StatePipeline
 
 __all__ = ['TorchMultiCamera']
 
@@ -58,6 +58,16 @@ class TorchMultiCamera:
             DEFAULT_COEFFICIENTS if coefficients is None else coefficients, reduction=reduction
         )
         self.observation_dim = self.env.camera_observation_dim
+        # Centralised training sees the full world state; it is normalised here (absolute
+        # frame, no re-centring) so the critic receives O(1) inputs like the actor does.
+        self.state_pipeline = StatePipeline(
+            self.env.num_cameras,
+            self.env.num_targets,
+            self.env.num_obstacles,
+            device=self.device,
+            dtype=self.dtype,
+        )
+        self.state_dim = self.env.state_dim
 
     def seed(self, seed: int) -> int:
         return self.env.seed(seed)
@@ -67,6 +77,11 @@ class TorchMultiCamera:
         camera_obs, _ = self.env.reset()
         self.opponent.reset()
         return self.observation_pipeline(camera_obs)
+
+    def state(self) -> torch.Tensor:
+        """Normalised global state for the centralised critic (training only)."""
+
+        return self.state_pipeline(self.env.state())
 
     def step(
         self, action: torch.Tensor
@@ -86,9 +101,7 @@ class TorchMultiCamera:
         camera_action = camera_action.to(dtype=self.dtype)
 
         target_action = self.opponent.act()
-        (camera_obs, _), (team_reward, _), done, info = self.env.step(
-            (camera_action, target_action)
-        )
+        (camera_obs, _), _, done, info = self.env.step((camera_action, target_action))
 
         if 'done_indices' in info:
             self.opponent.reset(info['done_indices'])
@@ -97,11 +110,26 @@ class TorchMultiCamera:
                 self.observation_pipeline(final_camera),
                 final_target,
             )
+            if 'final_state' in info:
+                info['final_state'] = self.state_pipeline(info['final_state'])
 
         observations = self.observation_pipeline(camera_obs)
-        rewards = self.auxiliary_rewards(team_reward, self.num_cameras, info)
+        # The shared task reward is the only thing that goes through the auxiliary shaper, and
+        # it keeps its team-wide reduction: coverage / success are genuinely team-level. The
+        # safety cost is *not* shaped or reduced here -- it stays per agent, so one agent's
+        # contact cannot be averaged into everybody's reward.
+        task_rewards = self.auxiliary_rewards(info['task_reward'], self.num_cameras, info)
+        safety_costs = info.get('agent_safety_cost')
+        if safety_costs is None:
+            safety_costs = torch.zeros_like(task_rewards)
+        rewards = task_rewards - safety_costs
+        info['task_rewards'] = task_rewards
+        info['agent_safety_cost'] = safety_costs
         info['reward'] = rewards
         dones = done.unsqueeze(-1).expand(-1, self.num_cameras)
+        # Post-step (and post-auto-reset) global state, i.e. s_{t+1}. Kept in ``info`` so the
+        # trainer can build its state buffer without re-reading env internals.
+        info['state'] = self.state()
         return observations, rewards, dones, info
 
     def __str__(self) -> str:

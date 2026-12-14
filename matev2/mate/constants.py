@@ -26,6 +26,8 @@ __all__ = [
     'target_observation_indices',
     'camera_observation_bounds',
     'target_observation_bounds',
+    'state_dim',
+    'state_bounds',
     'camera_coordinate_mask',
     'target_coordinate_mask',
 ]
@@ -171,6 +173,54 @@ def _obstacle_bounds() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
 def _flagged(bounds: Tuple[Tuple[float, ...], Tuple[float, ...]], reps: int):
     low, high = bounds
     return (low + (-1.0,)) * reps, (high + (1.0,)) * reps
+
+
+def state_dim(num_cameras: int, num_targets: int, num_obstacles: int) -> int:
+    """Width of ``TorchMultiAgentTracking.state()``.
+
+    The global state keeps every camera / target / obstacle, but drops the per-entity flag
+    column that observations carry (an entity that exists in the state is real by definition).
+    Order matches ``state()``: preserved + cameras + targets + obstacles.
+    """
+
+    return (
+        PRESERVED_DIM
+        + num_cameras * CAMERA_STATE_DIM_PRIVATE
+        + num_targets * TARGET_STATE_DIM_PRIVATE
+        + num_obstacles * OBSTACLE_STATE_DIM
+    )
+
+
+def state_bounds(
+    num_cameras: int,
+    num_targets: int,
+    num_obstacles: int,
+    device: torch.device = None,
+    dtype: torch.dtype = torch.float32,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Physical bounds of ``state()``, laid out exactly like the concatenation in the env.
+
+    Unlike the observation bounds there is no flag column and no relative re-centring: the
+    state is already expressed in the absolute world frame, so only shift + scale is needed.
+    Columns whose upper bound is ``inf`` (entity counts, target goal bits) fall into the
+    ``shift_only`` branch of ``StatePipeline`` and are passed through unscaled.
+    """
+
+    parts_low: Tuple[float, ...] = ()
+    parts_high: Tuple[float, ...] = ()
+    for bounds, reps in (
+        (_preserved_bounds(), 1),
+        (_camera_private_bounds(), num_cameras),
+        (_target_private_bounds(), num_targets),
+        (_obstacle_bounds(), num_obstacles),
+    ):
+        low, high = bounds
+        parts_low += low * reps
+        parts_high += high * reps
+    return (
+        torch.tensor(parts_low, device=device, dtype=dtype),
+        torch.tensor(parts_high, device=device, dtype=dtype),
+    )
 
 
 def camera_observation_bounds(

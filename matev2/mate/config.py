@@ -45,7 +45,8 @@ class MateConfig:
 
     name: str
     max_episode_steps: int
-    tracking_success_threshold: int
+    abnormal_probability: float
+    checking_step: int
     reward_type: str
     num_cargoes_per_target: int
     high_capacity_target_split: float
@@ -160,7 +161,7 @@ def _fill_entity_defaults(subconfig: Dict[str, Any], defaults: Dict[str, float])
             raise ValueError(f'`{key}` must be a positive number. Got {subconfig[key]}.')
 
 
-def _default_tracking_success_threshold(camera: Dict[str, Any], target: Dict[str, Any]) -> int:
+def _default_checking_step(camera: Dict[str, Any], target: Dict[str, Any]) -> int:
     check_length = int(
         math.sqrt(camera['min_viewing_angle'] * camera['max_sight_range'] ** 2 / 180.0)
     )
@@ -185,6 +186,12 @@ def load_config(
     max_episode_steps = int(config.get('max_episode_steps', 10000))
     if max_episode_steps <= 0:
         raise ValueError('`max_episode_steps` must be a positive integer.')
+
+    abnormal_probability = float(config.get('abnormal_probability', 0.5))
+    if not 0.0 <= abnormal_probability <= 1.0:
+        raise ValueError(
+            f'`abnormal_probability` must be between 0 and 1. Got {abnormal_probability}.'
+        )
 
     reward_type = config.get('reward_type', 'dense')
     if reward_type not in ('dense', 'sparse'):
@@ -218,12 +225,9 @@ def load_config(
     if not camera['step_size'] > 0.0:
         raise ValueError(f'`camera.step_size` must be a positive number. Got {camera["step_size"]}.')
 
-    tracking_success_threshold = int(
-        config.get('tracking_success_threshold', config.get('checking_step', 0))
-        or _default_tracking_success_threshold(camera, target)
-    )
-    if tracking_success_threshold <= 0:
-        raise ValueError('`tracking_success_threshold` must be a positive integer.')
+    checking_step = int(config.get('checking_step', 0) or _default_checking_step(camera, target))
+    if checking_step <= 0:
+        raise ValueError('`checking_step` must be a positive integer.')
 
     if 'radius_random_range' in obstacle:
         radius_range = _to_box_radius(obstacle['radius_random_range'])
@@ -240,7 +244,8 @@ def load_config(
     return MateConfig(
         name=str(config.get('name', 'MultiAgentTracking')),
         max_episode_steps=max_episode_steps,
-        tracking_success_threshold=tracking_success_threshold,
+        abnormal_probability=abnormal_probability,
+        checking_step=checking_step,
         reward_type=reward_type,
         num_cargoes_per_target=num_cargoes_per_target,
         high_capacity_target_split=high_capacity_target_split,
