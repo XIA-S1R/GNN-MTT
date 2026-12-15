@@ -423,6 +423,34 @@ class SafetyCostTests(unittest.TestCase):
             self.assertGreaterEqual(value, 0.0)
             self.assertLessEqual(value, weight + 1e-6)
 
+    def test_boundary_clearance_is_a_bounded_well(self) -> None:
+        margin = self.env.boundary_safe_margin
+        weight = self.env.boundary_clearance_weight
+        radius = float(self.env.config.camera_radius)
+        boundary = float(TERRAIN_SIZE) - radius  # 960 for the default config
+        positions = torch.tensor(
+            [[[0.0, 0.0], [100.0, 0.0], [200.0, 0.0], [300.0, 0.0]]]
+        )
+
+        def boundary_cost(x: float, overflow: float = 0.0) -> float:
+            positions[0, 0] = torch.tensor([x, 0.0])
+            set_camera_positions(self.env, positions)
+            self.no_overflow[0, 0] = overflow
+            return float(self._costs()['agent_boundary_cost'][0, 0])
+
+        # On the wall, with zero overflow: the well alone must price the parking spot.
+        self.assertAlmostEqual(boundary_cost(boundary), weight, places=6)
+        self.assertEqual(boundary_cost(boundary - margin), 0.0)
+        self.assertEqual(boundary_cost(boundary - margin - 25.0), 0.0)
+        self.assertAlmostEqual(boundary_cost(boundary - margin / 2.0), weight * 0.25, places=6)
+        # Overflow is additive on top of the potential, never a substitute for it.
+        self.assertAlmostEqual(
+            boundary_cost(boundary, overflow=0.5),
+            weight + 0.5 * self.env.boundary_overflow_cost,
+            places=6,
+        )
+        self.no_overflow[0, 0] = 0.0
+
 
 if __name__ == '__main__':
     unittest.main()

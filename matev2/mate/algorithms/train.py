@@ -14,7 +14,9 @@ from mate.algorithms.actions import discrete_camera_actions
 from mate.algorithms.model import CommunicationPolicy
 from mate.algorithms.ppo import PPOTrainer
 from mate.env import (
+    BOUNDARY_CLEARANCE_WEIGHT,
     BOUNDARY_OVERFLOW_COST,
+    BOUNDARY_SAFE_MARGIN,
     CLEARANCE_COST_WEIGHT,
     CLEARANCE_SAFE_MARGIN,
     COLLISION_HIT_COST,
@@ -259,6 +261,18 @@ def main() -> None:
         help='cost of a full step of boundary overflow, scaled by the overflow fraction',
     )
     parser.add_argument(
+        '--boundary-clearance-weight',
+        type=float,
+        default=BOUNDARY_CLEARANCE_WEIGHT,
+        help='height of the C^1 boundary potential saturating on the terrain wall',
+    )
+    parser.add_argument(
+        '--boundary-safe-margin',
+        type=float,
+        default=BOUNDARY_SAFE_MARGIN,
+        help='distance from the terrain wall within which the boundary potential is active',
+    )
+    parser.add_argument(
         '--comm-budget',
         type=float,
         default=None,
@@ -348,6 +362,8 @@ def main() -> None:
         'clearance_cost_weight': args.clearance_cost_weight,
         'clearance_safe_margin': args.clearance_safe_margin,
         'boundary_overflow_cost': args.boundary_overflow_cost,
+        'boundary_clearance_weight': args.boundary_clearance_weight,
+        'boundary_safe_margin': args.boundary_safe_margin,
     }
     if any(value < 0 for value in safety_kwargs.values()):
         parser.error('every safety-cost weight must be nonnegative.')

@@ -45,29 +45,40 @@ class PolicyOutput:
 
 
 class FullGraphAttention(nn.Module):
-    """Single-head GAT encoder over a complete graph with self-loops."""
+    """Single-head GATv2 encoder over a complete graph, with a residual self-preservation path.
+
+    GATv1 (``LeakyReLU(a_l^T W h_i + a_r^T W h_j)``) is additive inside the linear regime of
+    LeakyReLU, so after ``softmax_j`` the receiver-only factor cancels and every agent receives
+    the same global pool (measured inter-agent dispersion ~9e-4). That collapses the scheduler
+    into a global all-on/all-off switch. GATv2 applies the nonlinearity *before* the attention
+    vector, which keeps receiver-sender interaction, and the skip connection preserves each
+    agent's own identity so ``GraphScheduler`` can score edges pairwise.
+    """
 
     def __init__(self, in_features: int, out_features: int, negative_slope: float = 0.2):
         super().__init__()
-        self.projection = nn.Linear(in_features, out_features, bias=False)
-        self.attention = nn.Parameter(torch.empty(2 * out_features))
+        self.proj_left = nn.Linear(in_features, out_features, bias=False)
+        self.proj_right = nn.Linear(in_features, out_features, bias=False)
+        self.proj_value = nn.Linear(in_features, out_features, bias=False)
+        self.skip = nn.Linear(in_features, out_features, bias=False)
+        self.attention = nn.Parameter(torch.empty(out_features))
         self.leaky_relu = nn.LeakyReLU(negative_slope)
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        nn.init.xavier_uniform_(self.projection.weight)
+        nn.init.xavier_uniform_(self.proj_left.weight)
+        nn.init.xavier_uniform_(self.proj_right.weight)
+        nn.init.xavier_uniform_(self.proj_value.weight)
+        nn.init.xavier_uniform_(self.skip.weight)
         nn.init.xavier_uniform_(self.attention.view(1, -1))
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
-        projected = self.projection(hidden)
-        left = projected.unsqueeze(2).expand(-1, -1, projected.size(1), -1)
-        right = projected.unsqueeze(1).expand(-1, projected.size(1), -1, -1)
-        scores = self.leaky_relu(
-            torch.cat((left, right), dim=-1).mul(self.attention).sum(dim=-1)
-        )
+        left = self.proj_left(hidden).unsqueeze(2)    # [B, A, 1, D]
+        right = self.proj_right(hidden).unsqueeze(1)  # [B, 1, A, D]
+        scores = (self.leaky_relu(left + right) * self.attention).sum(dim=-1)
         coefficients = torch.softmax(scores, dim=-1)
-        aggregated = torch.matmul(coefficients, projected)
-        return F.elu(aggregated)
+        aggregated = torch.matmul(coefficients, self.proj_value(hidden))
+        return F.elu(aggregated) + self.skip(hidden)
 
 
 class GraphScheduler(nn.Module):
@@ -735,4 +746,95 @@ class CentralizedCritic(nn.Module):
         return CriticOutput(
             value=torch.cat((task_value, cost_value), dim=-1),
             next_hidden=CriticHidden(task=task_hidden, cost=cost_hidden),
+        )
+
+    def evaluate_sequence(
+        self,
+        states: torch.Tensor,
+        observations: torch.Tensor,
+        initial_hidden: Optional[CriticHidden] = None,
+        *,
+        dones: Optional[torch.Tensor] = None,
+    ) -> CriticOutput:
+        """Batched critic pass over a whole rollout, one GRU step per timestep.
+
+        ``_critic_values`` used to call ``forward`` once per timestep inside every PPO epoch,
+        i.e. 3000 tiny kernel launches per iteration for a 600-step rollout. The encoders are
+        time-invariant, so they are applied to the whole sequence at once and only the two
+        GRUCells keep a Python loop.
+        """
+
+        parameter = next(self.parameters())
+        states = torch.as_tensor(states, device=parameter.device, dtype=parameter.dtype)
+        observations = torch.as_tensor(observations, device=parameter.device, dtype=parameter.dtype)
+        if states.ndim != 3 or states.size(-1) != self.state_dim:
+            raise ValueError(
+                f'states must have shape [steps, batch, {self.state_dim}], '
+                f'got {tuple(states.shape)}.'
+            )
+        if observations.ndim != 4 or observations.size(-1) != self.observation_dim:
+            raise ValueError(
+                f'observations must have shape [steps, batch, agents, {self.observation_dim}], '
+                f'got {tuple(observations.shape)}.'
+            )
+        steps, batch, _ = states.shape
+        agents = observations.size(2)
+        if observations.shape[:2] != (steps, batch):
+            raise ValueError('states and observations must agree on (steps, batch).')
+
+        if initial_hidden is None:
+            hidden = self.initial_hidden(batch, agents, device=states.device, dtype=states.dtype)
+        else:
+            hidden = initial_hidden
+            if tuple(hidden.task.shape) != (batch, self.hidden_dim):
+                raise ValueError(
+                    f'initial task hidden must have shape {(batch, self.hidden_dim)}, '
+                    f'got {tuple(hidden.task.shape)}.'
+                )
+            if tuple(hidden.cost.shape) != (batch, agents, self.hidden_dim):
+                raise ValueError(
+                    f'initial cost hidden must have shape {(batch, agents, self.hidden_dim)}, '
+                    f'got {tuple(hidden.cost.shape)}.'
+                )
+
+        keep: Optional[torch.Tensor] = None
+        if dones is not None and steps > 1:
+            step_resets = torch.as_tensor(dones, device=states.device, dtype=torch.bool)
+            if step_resets.ndim == 3:
+                step_resets = step_resets.any(dim=-1)
+            if step_resets.shape != (steps, batch):
+                raise ValueError(
+                    f'dones must have shape {(steps, batch)} or {(steps, batch, agents)}, '
+                    f'got {tuple(step_resets.shape)}.'
+                )
+            # A reset zeroes the state *before* the GRU of the new episode sees its input.
+            keep = (~step_resets[:-1]).to(states.dtype)
+
+        encoded_states = self.state_encoder(states)
+        encoded_observations = self.observation_encoder(observations)
+        flat_obs = encoded_observations.reshape(steps, batch * agents, self.hidden_dim)
+
+        task_hidden = hidden.task
+        cost_hidden = hidden.cost
+        task_steps: list = []
+        cost_steps: list = []
+        for timestep in range(steps):
+            if timestep > 0 and keep is not None:
+                gate = keep[timestep - 1].unsqueeze(-1)
+                task_hidden = task_hidden * gate
+                cost_hidden = cost_hidden * gate.unsqueeze(-1)
+            task_hidden = self.task_gru(encoded_states[timestep], task_hidden)
+            cost_hidden = self.cost_gru(
+                flat_obs[timestep], cost_hidden.reshape(batch * agents, self.hidden_dim)
+            ).view(batch, agents, self.hidden_dim)
+            task_steps.append(task_hidden)
+            cost_steps.append(cost_hidden)
+
+        task_seq = torch.stack(task_steps, dim=0)
+        cost_seq = torch.stack(cost_steps, dim=0)
+        task_value = self.task_head(task_seq).unsqueeze(2).expand(-1, -1, agents, -1)
+        cost_value = self.cost_head(cost_seq)
+        return CriticOutput(
+            value=torch.cat((task_value, cost_value), dim=-1),
+            next_hidden=CriticHidden(task=task_seq, cost=cost_seq),
         )

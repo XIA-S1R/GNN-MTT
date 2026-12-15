@@ -950,6 +950,14 @@ class PPOTrainer:
 
         if self.critic is None or rollout.states is None:
             return None
+        if hasattr(self.critic, 'evaluate_sequence'):
+            # One batched pass instead of ``steps`` per-timestep calls: the encoders are
+            # time-invariant, only the GRUs need the loop.
+            return self.critic.evaluate_sequence(
+                rollout.states,
+                rollout.observations,
+                dones=rollout.dones,
+            ).value
         steps, batch, agents = rollout.observations.shape[:3]
         critic_hidden = self.critic.initial_hidden(
             batch, agents,
@@ -1066,6 +1074,24 @@ class PPOTrainer:
         # The old critic outputs are NOT re-normalised with the new statistics: at epoch 0
         # new_value == old_value must still hold, otherwise the clipped value loss fires
         # spuriously on the first pass.
+        # Explained variance of the *pre-update* critic, measured with the statistics the
+        # rollout was collected under (before this batch is folded in). Logged so a long run
+        # can be diagnosed from metrics.jsonl without reloading checkpoints.
+        with torch.no_grad():
+            if self.value_normalization:
+                old_task_values = self.task_value_norm.denormalize(rollout.old_values[..., 0])
+                old_cost_values = self.cost_value_norm.denormalize(rollout.old_values[..., 1])
+            else:
+                old_task_values = rollout.old_values[..., 0]
+                old_cost_values = rollout.old_values[..., 1]
+            task_variance = rollout.task_returns.var(unbiased=False).clamp_min(1e-8)
+            cost_variance = rollout.cost_returns.var(unbiased=False).clamp_min(1e-8)
+            explained_variance_task = 1.0 - float(
+                (rollout.task_returns - old_task_values).var(unbiased=False) / task_variance
+            )
+            explained_variance_cost = 1.0 - float(
+                (rollout.cost_returns - old_cost_values).var(unbiased=False) / cost_variance
+            )
         if self.value_normalization:
             self.task_value_norm.update(rollout.task_returns)
             self.cost_value_norm.update(rollout.cost_returns)
@@ -1179,6 +1205,8 @@ class PPOTrainer:
                 'critic_grad_norm': float(critic_grad_norm.detach()),
                 'task_value_std': float(self.task_value_norm.std),
                 'cost_value_std': float(self.cost_value_norm.std),
+                'explained_variance_task': explained_variance_task,
+                'explained_variance_cost': explained_variance_cost,
                 'value_coef': float(self.value_coef),
                 'comm_lambda': float(self.comm_lambda),
                 'comm_loss': comm_loss_value,

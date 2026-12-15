@@ -9,6 +9,7 @@ from mate.algorithms.model import (
     CentralizedCritic,
     CommunicationPolicy,
     CriticOutput,
+    FullGraphAttention,
     GraphScheduler,
     MaskedSelfAttention,
     PolicyOutput,
@@ -457,6 +458,97 @@ class SplitHeadTests(unittest.TestCase):
         # Without the min_std floor a 1e-7 residue would be blown up to O(1).
         self.assertTrue(torch.isfinite(targets).all())
         self.assertLessEqual(float(targets.abs().max()), 1e-3)
+
+    def test_critic_evaluate_sequence_matches_step_by_step(self) -> None:
+        torch.manual_seed(17)
+        critic = CentralizedCritic(state_dim=20, observation_dim=12, hidden_dim=16)
+        steps, batch, agents = 5, 3, 4
+        states = torch.randn(steps, batch, 20)
+        observations = torch.randn(steps, batch, agents, 12)
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[1, 0] = True
+        dones[3, 2] = True
+
+        hidden = critic.initial_hidden(batch, agents)
+        previous_done = torch.zeros(batch, dtype=torch.bool)
+        step_values = []
+        for timestep in range(steps):
+            out = critic(states[timestep], observations[timestep], hidden, reset_mask=previous_done)
+            step_values.append(out.value)
+            hidden = out.next_hidden
+            previous_done = dones[timestep]
+        ref_values = torch.stack(step_values)
+
+        critic.zero_grad(set_to_none=True)
+        ref_values.pow(2).mean().backward()
+        ref_grads = [p.grad.detach().clone() for p in critic.parameters()]
+
+        seq_out = critic.evaluate_sequence(states, observations, dones=dones)
+        self.assertTrue(torch.allclose(seq_out.value, ref_values, atol=1e-5, rtol=1e-5))
+
+        critic.zero_grad(set_to_none=True)
+        seq_out.value.pow(2).mean().backward()
+        for param, ref_grad in zip(critic.parameters(), ref_grads):
+            self.assertIsNotNone(param.grad)
+            self.assertTrue(torch.allclose(param.grad, ref_grad, atol=1e-5, rtol=1e-5))
+
+    def test_state_pipeline_bounds_and_final_state_before_reset(self) -> None:
+        config = load_config('MATE-4v8-9-mobile.yaml', max_episode_steps=1)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=3)
+        env.reset()
+        state = env.state()
+        self.assertEqual(tuple(state.shape), (2, env.state_dim))
+        pipeline = env.state_pipeline
+        bounded = pipeline.full_scale
+        self.assertGreater(int(bounded.sum()), 0)
+        self.assertLessEqual(float(state[:, bounded].abs().max()), 1.0 + 1e-4)
+
+        action = torch.zeros(2, env.num_cameras, env.action_dim)
+        _, _, done, info = env.step(action)
+        self.assertTrue(bool(done.all()))  # max_episode_steps = 1 -> truncated immediately
+        self.assertIn('final_state', info)
+        # The snapshot must be the episode's last state, not the freshly reset s_0.
+        self.assertFalse(torch.allclose(info['final_state'], info['state']))
+
+    def test_communication_policy_deploys_without_critic(self) -> None:
+        policy = CommunicationPolicy(12, hidden_dim=16, gat_dim=16, key_dim=16)
+        policy.eval()
+        observation = torch.randn(2, 4, 12)
+        with torch.no_grad():
+            output = policy(observation, deterministic=True)
+        self.assertIsNone(output.value)
+        self.assertEqual(tuple(output.action.shape), (2, 4, 2))
+        # Deploying only the actor must be enough: no critic keys are involved.
+        clone = CommunicationPolicy(12, hidden_dim=16, gat_dim=16, key_dim=16)
+        clone.load_state_dict(policy.state_dict())
+        with torch.no_grad():
+            deployed = clone(observation, deterministic=True)
+        self.assertTrue(torch.equal(deployed.action, output.action))
+
+    def test_gatv2_does_not_collapse_and_separates_edge_probabilities(self) -> None:
+        torch.manual_seed(7)
+        gat = FullGraphAttention(128, 64)
+        hidden = torch.randn(2, 4, 128)
+        out = gat(hidden)
+        self.assertEqual(tuple(out.shape), (2, 4, 64))
+
+        def dispersion(x: torch.Tensor) -> float:
+            centred = x - x.mean(dim=1, keepdim=True)
+            return float(centred.norm(dim=-1).mean() / x.norm(dim=-1, keepdim=True).mean())
+
+        # GATv1 collapsed this to ~9e-4, which is why the scheduler degenerated into a
+        # global on/off switch.
+        self.assertGreater(dispersion(out), 0.1)
+
+        scheduler = GraphScheduler(node_features=64, hidden_features=32)
+        agents = out.size(1)
+        receiver = out.unsqueeze(2).expand(-1, -1, agents, -1)
+        sender = out.unsqueeze(1).expand(-1, agents, -1, -1)
+        pair = torch.cat((receiver, sender), dim=-1)
+        off_diagonal = ~torch.eye(agents, dtype=torch.bool)
+        logits = scheduler.edge_mlp(pair[:, off_diagonal])
+        edge_prob = torch.softmax(logits, dim=-1)[..., 1]
+        self.assertGreater(float(edge_prob.std()), 1e-3)
 
     def test_value_norm_unbiased_ema_and_round_trip(self) -> None:
         norm = ValueNorm(decay=0.99, min_std=1e-2)

@@ -34,6 +34,11 @@ ABNORMAL_DELIVERY_PENALTY = -10.0
 # not the cheapest way to end the episode.
 COLLISION_HIT_COST = 0.5
 COLLISION_STICK_COST = 0.05
+# Boundary potential: the terrain edge at +-(TERRAIN_SIZE - radius) used to be free to park
+# against. A bounded C^1 well mirroring the obstacle clearance term makes hugging the wall
+# costly too, while still leaving the approach lanes near the warehouses (|x| <= 850) free.
+BOUNDARY_CLEARANCE_WEIGHT = 0.15
+BOUNDARY_SAFE_MARGIN = 60.0
 # Bounded C^1 clearance potential: zero at d >= CLEARANCE_SAFE_MARGIN, saturating exactly
 # at CLEARANCE_COST_WEIGHT on the surface. A quadratic well has no cliff, so it cannot
 # trade a huge one-step saving for a slightly smaller distance.
@@ -72,6 +77,8 @@ class TorchMultiAgentTracking:
         clearance_cost_weight: Optional[float] = None,
         clearance_safe_margin: Optional[float] = None,
         boundary_overflow_cost: Optional[float] = None,
+        boundary_clearance_weight: Optional[float] = None,
+        boundary_safe_margin: Optional[float] = None,
         **kwargs,
     ) -> None:
         self.config = config if isinstance(config, MateConfig) else load_config(config, **kwargs)
@@ -102,6 +109,16 @@ class TorchMultiAgentTracking:
         self.boundary_overflow_cost = _nonnegative(
             BOUNDARY_OVERFLOW_COST if boundary_overflow_cost is None else boundary_overflow_cost,
             'boundary_overflow_cost',
+        )
+        self.boundary_clearance_weight = _nonnegative(
+            BOUNDARY_CLEARANCE_WEIGHT
+            if boundary_clearance_weight is None
+            else boundary_clearance_weight,
+            'boundary_clearance_weight',
+        )
+        self.boundary_safe_margin = _nonnegative(
+            BOUNDARY_SAFE_MARGIN if boundary_safe_margin is None else boundary_safe_margin,
+            'boundary_safe_margin',
         )
 
         cfg = self.config
@@ -769,7 +786,22 @@ class TorchMultiAgentTracking:
         else:
             clearance_cost = torch.zeros(batch, cameras, device=self.device, dtype=self.dtype)
 
-        boundary_cost = self.boundary_overflow_cost * collision_info['agent_boundary_overflow']
+        # Distance to the terrain wall, measured from the same clamped edge the collision
+        # handler uses. Parked on the wall (gap = 0) or sliding tangentially along it forces
+        # zero overflow, so without this term hugging the boundary is literally free.
+        if self.boundary_clearance_weight > 0.0 and self.boundary_safe_margin > 0.0:
+            boundary = consts.TERRAIN_SIZE - float(self.config.camera_radius)
+            boundary_gap = (boundary - self.camera_location.abs()).amin(dim=-1).clamp_min(0.0)
+            boundary_profile = (1.0 - boundary_gap / self.boundary_safe_margin).clamp_min(0.0)
+            boundary_clearance_cost = self.boundary_clearance_weight * boundary_profile.pow(2)
+        else:
+            boundary_clearance_cost = torch.zeros(
+                batch, cameras, device=self.device, dtype=self.dtype
+            )
+        boundary_cost = (
+            self.boundary_overflow_cost * collision_info['agent_boundary_overflow']
+            + boundary_clearance_cost
+        )
         agent_safety_cost = hit_cost + clearance_cost + boundary_cost
         return {
             'agent_safety_cost': agent_safety_cost,

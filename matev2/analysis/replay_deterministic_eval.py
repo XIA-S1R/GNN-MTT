@@ -22,7 +22,26 @@ sys.path.insert(0, str(REPO))
 from mate import constants
 from mate.algorithms.actions import discrete_camera_actions
 from mate.algorithms.model import CommunicationPolicy
+from mate.env import (
+    BOUNDARY_CLEARANCE_WEIGHT,
+    BOUNDARY_OVERFLOW_COST,
+    BOUNDARY_SAFE_MARGIN,
+    CLEARANCE_COST_WEIGHT,
+    CLEARANCE_SAFE_MARGIN,
+    COLLISION_HIT_COST,
+    COLLISION_STICK_COST,
+)
 from mate.multicamera import TorchMultiCamera
+
+SAFETY_DEFAULTS = {
+    'collision_hit_cost': COLLISION_HIT_COST,
+    'collision_stick_cost': COLLISION_STICK_COST,
+    'clearance_cost_weight': CLEARANCE_COST_WEIGHT,
+    'clearance_safe_margin': CLEARANCE_SAFE_MARGIN,
+    'boundary_overflow_cost': BOUNDARY_OVERFLOW_COST,
+    'boundary_clearance_weight': BOUNDARY_CLEARANCE_WEIGHT,
+    'boundary_safe_margin': BOUNDARY_SAFE_MARGIN,
+}
 
 
 def as_list(tensor: torch.Tensor):
@@ -33,7 +52,12 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     run_args = checkpoint.get("arguments", {})
     config = run_args.get("config", "MATE-4v8-9.yaml")
-    env = TorchMultiCamera(config, num_envs=num_envs, device=device, seed=seed)
+    # Replay has to use the same safety costs the policy was trained with, otherwise the
+    # returns it reports are not comparable to the training curves.
+    safety_kwargs = {key: float(run_args.get(key, default)) for key, default in SAFETY_DEFAULTS.items()}
+    env = TorchMultiCamera(
+        config, num_envs=num_envs, device=device, seed=seed, **safety_kwargs
+    )
     env.env.auto_reset = False
     observation = env.reset()
     policy = CommunicationPolicy(env.observation_dim).to(device)
@@ -44,7 +68,14 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
     hidden = policy.initial_hidden(batch, agents, device=device, dtype=observation.dtype)
     previous_done = torch.zeros(batch, device=device, dtype=torch.bool)
     episode_returns = torch.zeros(batch, device=device, dtype=observation.dtype)
+    episode_task_returns = torch.zeros_like(episode_returns)
+    episode_safety_costs = torch.zeros_like(episode_returns)
     episode_lengths = torch.zeros(batch, device=device, dtype=torch.int64)
+    contact_any = torch.zeros(batch, device=device, dtype=torch.bool)
+    obstacle_any = torch.zeros(batch, device=device, dtype=torch.bool)
+    inter_uav_any = torch.zeros(batch, device=device, dtype=torch.bool)
+    boundary_any = torch.zeros(batch, device=device, dtype=torch.bool)
+    contact_steps = torch.zeros(batch, device=device, dtype=torch.int64)
     records: list[dict] = []
 
     def new_episode(row: int, episode_id: int):
@@ -58,6 +89,8 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
             "pan_zoom_actions": [],
             "delta_xy": [],
             "rewards": [],
+            "task_rewards": [],
+            "safety_costs": [],
             "entropy_movement": [],
             "entropy_pan_zoom": [],
             "graph_density": [],
@@ -86,8 +119,15 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
                 dtype=observation.dtype,
             )
             next_observation, reward, done, info = env.step(camera_action)
-            episode_returns += reward[:, 0]
+            episode_returns += reward.mean(dim=-1)
+            episode_task_returns += info["task_rewards"].mean(dim=-1)
+            episode_safety_costs += info["agent_safety_cost"].mean(dim=-1)
             episode_lengths += 1
+            contact_any |= info["collision"]
+            contact_steps += info["collision"].to(torch.int64)
+            obstacle_any |= info["collision_obstacle"]
+            inter_uav_any |= info["collision_inter_uav"]
+            boundary_any |= info["boundary_crossing"]
             distributions = torch.distributions.Categorical(logits=output.logits)
             entropies = distributions.entropy()
 
@@ -98,7 +138,9 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
                 record["delta_xy"].append(as_list(camera_action[row, :, 2:4]))
                 record["positions"].append(as_list(env.env.camera_location[row]))
                 record["targets"].append(as_list(env.env.target_location[row]))
-                record["rewards"].append(float(reward[row, 0]))
+                record["rewards"].append(float(reward[row].mean()))
+                record["task_rewards"].append(float(info["task_rewards"][row].mean()))
+                record["safety_costs"].append(float(info["agent_safety_cost"][row].mean()))
                 record["entropy_pan_zoom"].append(float(entropies[row, :, 0].mean()))
                 record["entropy_movement"].append(float(entropies[row, :, 1].mean()))
                 record["graph_density"].append(float(output.graph_density[row]))
@@ -109,22 +151,33 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
                 record.update(
                     {
                         "return": float(episode_returns[row]),
+                        "task_return": float(episode_task_returns[row]),
+                        "safety_cost": float(episode_safety_costs[row]),
                         "length": int(episode_lengths[row]),
-                        "collision": bool(info["collision"][row]),
-                        "collision_obstacle": bool(info["collision_obstacle"][row]),
-                        "collision_inter_uav": bool(info["collision_inter_uav"][row]),
-                        "collision_boundary": bool(info["collision_boundary"][row]),
+                        "collision": bool(contact_any[row]),
+                        "collision_obstacle": bool(obstacle_any[row]),
+                        "collision_inter_uav": bool(inter_uav_any[row]),
+                        "boundary_crossing": bool(boundary_any[row]),
+                        "contact_steps": int(contact_steps[row]),
+                        "terminated": bool(info["terminated"][row]),
                         "collision_step": int(info["collision_step"][row]),
                         "collision_count": int(info["collision_count"][row]),
-                        "coverage_rate": float(info["coverage_rate"][row]),
+                        "mean_coverage_rate": float(info["mean_coverage_rate"][row]),
+                        "instant_coverage_rate": float(info["instant_coverage_rate"][row]),
                         "success_rate": float(info["success_rate"][row]),
-                        "tracking_tasks_attempted": int(info["tracking_tasks_attempted"][row]),
-                        "tracking_tasks_succeeded": int(info["tracking_tasks_succeeded"][row]),
+                        "tracking_progress": float(info["tracking_progress"][row]),
                     }
                 )
                 records.append(record)
                 episode_returns[row] = 0.0
+                episode_task_returns[row] = 0.0
+                episode_safety_costs[row] = 0.0
                 episode_lengths[row] = 0
+                contact_any[row] = False
+                obstacle_any[row] = False
+                inter_uav_any[row] = False
+                boundary_any[row] = False
+                contact_steps[row] = 0
                 episode_id_by_row[row] = max(episode_id_by_row) + 1
 
             if len(records) >= episodes:
@@ -202,6 +255,8 @@ def summarize(data: dict) -> dict:
         "checkpoint_iteration": data["checkpoint_iteration"],
         "episodes": len(records),
         "mean_return": sum(ep["return"] for ep in records) / len(records),
+        "mean_task_return": sum(ep["task_return"] for ep in records) / len(records),
+        "mean_safety_cost": sum(ep["safety_cost"] for ep in records) / len(records),
         "std_return": (
             sum((ep["return"] - sum(x["return"] for x in records) / len(records)) ** 2 for ep in records)
             / max(len(records) - 1, 1)
@@ -210,11 +265,13 @@ def summarize(data: dict) -> dict:
         "collision_rate": sum(ep["collision"] for ep in records) / len(records),
         "obstacle_collision_rate": sum(ep["collision_obstacle"] for ep in records) / len(records),
         "inter_uav_collision_rate": sum(ep["collision_inter_uav"] for ep in records) / len(records),
-        "boundary_collision_rate": sum(ep["collision_boundary"] for ep in records) / len(records),
-        "mean_coverage_rate": sum(ep["coverage_rate"] for ep in records) / len(records),
+        "boundary_crossing_rate": sum(ep["boundary_crossing"] for ep in records) / len(records),
+        "mean_contact_steps": sum(ep["contact_steps"] for ep in records) / len(records),
+        "termination_rate": sum(ep["terminated"] for ep in records) / len(records),
+        "mean_coverage_rate": sum(ep["mean_coverage_rate"] for ep in records) / len(records),
+        "mean_instant_coverage_rate": sum(ep["instant_coverage_rate"] for ep in records) / len(records),
         "mean_success_rate": sum(ep["success_rate"] for ep in records) / len(records),
-        "mean_tracking_tasks_attempted": sum(ep["tracking_tasks_attempted"] for ep in records) / len(records),
-        "mean_tracking_tasks_succeeded": sum(ep["tracking_tasks_succeeded"] for ep in records) / len(records),
+        "mean_tracking_progress": sum(ep["tracking_progress"] for ep in records) / len(records),
         "mean_graph_density": sum(sum(ep["graph_density"]) / len(ep["graph_density"]) for ep in records) / len(records),
         "movement_actions": action_stats["movement_actions"],
         "pan_zoom_actions": action_stats["pan_zoom_actions"],
