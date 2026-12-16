@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -12,6 +13,24 @@ from mate.algorithms.actions import discrete_camera_actions
 from mate.algorithms.model import CentralizedCritic, CommunicationPolicy
 
 __all__ = ['PPOTrainer', 'ReturnScaler', 'ValueNorm', 'RolloutBuffer', 'compute_gae']
+
+
+def _make_adam(params_or_groups, **kwargs) -> torch.optim.Adam:
+    items = list(params_or_groups)
+    tensors = []
+    for item in items:
+        if isinstance(item, dict):
+            tensors.extend(item.get('params', ()))
+        else:
+            tensors.append(item)
+    if tensors and all(
+        isinstance(t, torch.Tensor) and t.is_cuda and t.is_floating_point() for t in tensors
+    ):
+        try:
+            return torch.optim.Adam(items, fused=True, **kwargs)
+        except (RuntimeError, TypeError):
+            pass
+    return torch.optim.Adam(items, **kwargs)
 
 
 def _per_agent(flags: torch.Tensor, reference: torch.Tensor, name: str) -> torch.Tensor:
@@ -440,23 +459,27 @@ class RolloutBuffer:
         running_task = torch.zeros_like(running_returns)
         running_cost = torch.zeros_like(running_returns)
         running_lengths = torch.zeros_like(running_returns, dtype=torch.int64)
-        for timestep in range(raw_task_rewards.size(0)):
-            step_task = raw_task_rewards[timestep].mean(dim=-1)
-            step_cost = raw_safety_costs[timestep].mean(dim=-1)
-            running_task = running_task + step_task
-            running_cost = running_cost + step_cost
-            running_returns = running_returns + step_task - step_cost
-            running_lengths = running_lengths + 1
+        step_tasks = raw_task_rewards.mean(dim=-1)
+        step_costs = raw_safety_costs.mean(dim=-1)
+        done_steps = dones[..., 0].any(dim=-1).nonzero(as_tuple=False).flatten().tolist()
+        prev = 0
+        for timestep in done_steps:
+            chunk_task = step_tasks[prev:timestep + 1].sum(dim=0)
+            chunk_cost = step_costs[prev:timestep + 1].sum(dim=0)
+            running_task = running_task + chunk_task
+            running_cost = running_cost + chunk_cost
+            running_returns = running_returns + chunk_task - chunk_cost
+            running_lengths = running_lengths + (timestep - prev + 1)
             finished = dones[timestep, :, 0]
-            if bool(finished.any()):
-                completed_returns.append(running_returns[finished])
-                completed_task_returns.append(running_task[finished])
-                completed_safety_costs.append(running_cost[finished])
-                completed_lengths.append(running_lengths[finished])
-                running_returns = torch.where(finished, torch.zeros_like(running_returns), running_returns)
-                running_task = torch.where(finished, torch.zeros_like(running_task), running_task)
-                running_cost = torch.where(finished, torch.zeros_like(running_cost), running_cost)
-                running_lengths = torch.where(finished, torch.zeros_like(running_lengths), running_lengths)
+            completed_returns.append(running_returns[finished])
+            completed_task_returns.append(running_task[finished])
+            completed_safety_costs.append(running_cost[finished])
+            completed_lengths.append(running_lengths[finished])
+            running_returns = torch.where(finished, torch.zeros_like(running_returns), running_returns)
+            running_task = torch.where(finished, torch.zeros_like(running_task), running_task)
+            running_cost = torch.where(finished, torch.zeros_like(running_cost), running_cost)
+            running_lengths = torch.where(finished, torch.zeros_like(running_lengths), running_lengths)
+            prev = timestep + 1
 
         def concat(chunks: List[torch.Tensor]) -> torch.Tensor:
             return torch.cat(chunks) if chunks else raw_task_rewards.new_empty((0,))
@@ -593,6 +616,8 @@ class PPOTrainer:
         comm_lambda_max: float = 5.0,
         comm_warmup_iterations: int = 0,
         scheduler_lr: Optional[float] = 2e-4,
+        scheduler_weight_decay: float = 1e-4,
+        num_minibatches: int = 1,
         critic: Optional[CentralizedCritic] = None,
         critic_lr: Optional[float] = None,
         value_normalization: bool = True,
@@ -647,7 +672,13 @@ class PPOTrainer:
         self.return_scaler = ReturnScaler()
         if scheduler_lr is not None and float(scheduler_lr) < 0.0:
             raise ValueError('scheduler_lr must be nonnegative when set.')
+        if scheduler_weight_decay < 0.0:
+            raise ValueError('scheduler_weight_decay must be nonnegative.')
+        if int(num_minibatches) <= 0:
+            raise ValueError('num_minibatches must be positive.')
         self.scheduler_lr = None if scheduler_lr is None else float(scheduler_lr)
+        self.scheduler_weight_decay = float(scheduler_weight_decay)
+        self.num_minibatches = int(num_minibatches)
         scheduler = getattr(policy, 'scheduler', None)
         if scheduler is not None and self.scheduler_lr is not None:
             scheduler_params = list(scheduler.parameters())
@@ -657,10 +688,16 @@ class PPOTrainer:
             if trunk_params:
                 param_groups.append({'params': trunk_params, 'lr': learning_rate})
             if scheduler_params:
-                param_groups.append({'params': scheduler_params, 'lr': self.scheduler_lr})
-            self.optimizer = torch.optim.Adam(param_groups)
+                param_groups.append(
+                    {
+                        'params': scheduler_params,
+                        'lr': self.scheduler_lr,
+                        'weight_decay': self.scheduler_weight_decay,
+                    }
+                )
+            self.optimizer = _make_adam(param_groups)
         else:
-            self.optimizer = torch.optim.Adam(policy.parameters(), lr=learning_rate)
+            self.optimizer = _make_adam(policy.parameters(), lr=learning_rate)
 
         # --- CTDE critic -------------------------------------------------------------
         # The critic is a separate module with its own optimiser. Two consequences that
@@ -681,9 +718,13 @@ class PPOTrainer:
         self.critic_optimizer = None
         if self.critic is not None:
             critic_optimizer_lr = learning_rate if critic_lr is None else float(critic_lr)
-            self.critic_optimizer = torch.optim.Adam(
+            self.critic_optimizer = _make_adam(
                 self.critic.parameters(), lr=critic_optimizer_lr
             )
+        seq_fn = getattr(self.policy, 'evaluate_actions_sequence', None)
+        self._actor_seq_accepts_expected_grad = (
+            seq_fn is not None and 'need_expected_grad' in inspect.signature(seq_fn).parameters
+        )
 
     def _current_state(self, observation: torch.Tensor) -> Optional[torch.Tensor]:
         """Normalised global state, or ``None`` for environments without one."""
@@ -724,6 +765,7 @@ class PPOTrainer:
         # Raw (unscaled) return of the episode currently running in each environment. Only
         # finished episodes are folded into the scaler, so partial ones cannot bias it.
         raw_episode_return = torch.zeros(batch, device=observation.device, dtype=observation.dtype)
+        env_auto_reset = bool(getattr(getattr(self.env, 'env', None), 'auto_reset', False))
         with torch.no_grad():
             for _ in range(steps):
                 output = self.policy(
@@ -739,6 +781,7 @@ class PPOTrainer:
                     movement_actions=output.action[..., 1],
                     camera_step_size=self.camera_step_size,
                     dtype=observation.dtype,
+                    validate=False,
                 )
                 next_observation, reward, done, info = self.env.step(camera_action)
                 # Critic forward runs on (s_t, o_t) with the *previous* done mask, mirroring
@@ -789,7 +832,8 @@ class PPOTrainer:
                 )
                 net_reward = task_reward - safety_cost
                 raw_episode_return = raw_episode_return + net_reward.mean(dim=-1)
-                if bool(finished.any()):
+                any_finished = ('done_indices' in info) if env_auto_reset else bool(finished.any())
+                if any_finished:
                     self.return_scaler.update(raw_episode_return[finished])
                     raw_episode_return = torch.where(
                         finished,
@@ -945,74 +989,94 @@ class PPOTrainer:
             cost_norm=self.cost_value_norm if self.value_normalization else None,
         )
 
-    def _critic_values(self, rollout: RolloutBatch) -> Optional[torch.Tensor]:
+    @staticmethod
+    def _slice_envs(tensor: torch.Tensor, env_indices: Optional[torch.Tensor], dim: int) -> torch.Tensor:
+        return tensor if env_indices is None else tensor.index_select(dim, env_indices)
+
+    def _critic_values(
+        self, rollout: RolloutBatch, env_indices: Optional[torch.Tensor] = None
+    ) -> Optional[torch.Tensor]:
         """Re-run the critic over the stored states: normalised values, [T, B, A, 2]."""
 
         if self.critic is None or rollout.states is None:
             return None
+        states = self._slice_envs(rollout.states, env_indices, 1)
+        observations = self._slice_envs(rollout.observations, env_indices, 1)
+        dones = self._slice_envs(rollout.dones, env_indices, 1)
         if hasattr(self.critic, 'evaluate_sequence'):
             # One batched pass instead of ``steps`` per-timestep calls: the encoders are
             # time-invariant, only the GRUs need the loop.
             return self.critic.evaluate_sequence(
-                rollout.states,
-                rollout.observations,
-                dones=rollout.dones,
+                states,
+                observations,
+                dones=dones,
             ).value
-        steps, batch, agents = rollout.observations.shape[:3]
+        steps, batch, agents = observations.shape[:3]
         critic_hidden = self.critic.initial_hidden(
             batch, agents,
-            device=rollout.observations.device,
-            dtype=rollout.observations.dtype,
+            device=observations.device,
+            dtype=observations.dtype,
         )
         previous_done = torch.zeros(
-            batch, device=rollout.observations.device, dtype=torch.bool
+            batch, device=observations.device, dtype=torch.bool
         )
         values = []
         for timestep in range(steps):
             output = self.critic(
-                rollout.states[timestep],
-                rollout.observations[timestep],
+                states[timestep],
+                observations[timestep],
                 critic_hidden,
                 reset_mask=previous_done,
             )
             values.append(output.value)
             critic_hidden = output.next_hidden
-            previous_done = rollout.dones[timestep].any(dim=-1)
+            previous_done = dones[timestep].any(dim=-1)
         return torch.stack(values)
 
-    def _evaluate_rollout(self, rollout: RolloutBatch):
-        critic_values = self._critic_values(rollout)
+    def _evaluate_actor(
+        self,
+        rollout: RolloutBatch,
+        env_indices: Optional[torch.Tensor] = None,
+        *,
+        need_expected_grad: bool = True,
+    ):
+        observations = self._slice_envs(rollout.observations, env_indices, 1)
+        actions = self._slice_envs(rollout.actions, env_indices, 1)
+        initial_hidden = self._slice_envs(rollout.initial_hidden, env_indices, 0)
+        dones = self._slice_envs(rollout.dones, env_indices, 1)
+        gumbel_noise = self._slice_envs(rollout.gumbel_noise, env_indices, 1)
         if hasattr(self.policy, 'evaluate_actions_sequence'):
+            seq_kwargs = {'dones': dones, 'gumbel_noise': gumbel_noise}
+            if self._actor_seq_accepts_expected_grad:
+                seq_kwargs['need_expected_grad'] = need_expected_grad
             output = self.policy.evaluate_actions_sequence(
-                rollout.observations,
-                rollout.actions,
-                rollout.initial_hidden,
-                dones=rollout.dones,
-                gumbel_noise=rollout.gumbel_noise,
+                observations,
+                actions,
+                initial_hidden,
+                **seq_kwargs,
             )
             return (
                 output.log_prob_pan_zoom,
                 output.log_prob_movement,
-                critic_values,
                 output.entropy_pan_zoom,
                 output.entropy_movement,
                 output.graph_density,
                 output.edge_prob_mean,
             )
-        hidden = rollout.initial_hidden
+        hidden = initial_hidden
         previous_done = torch.zeros(
-            rollout.observations.size(1), device=rollout.observations.device, dtype=torch.bool
+            observations.size(1), device=observations.device, dtype=torch.bool
         )
         log_probs_pan_zoom, log_probs_movement = [], []
         entropies_pan_zoom, entropies_movement, densities = [], [], []
         edge_probs = []
-        for timestep in range(rollout.observations.size(0)):
+        for timestep in range(observations.size(0)):
             output = self.policy.evaluate_actions(
-                rollout.observations[timestep],
-                rollout.actions[timestep],
+                observations[timestep],
+                actions[timestep],
                 hidden,
                 reset_mask=previous_done,
-                gumbel_noise=rollout.gumbel_noise[timestep],
+                gumbel_noise=gumbel_noise[timestep],
             )
             log_probs_pan_zoom.append(output.log_prob_pan_zoom)
             log_probs_movement.append(output.log_prob_movement)
@@ -1021,15 +1085,34 @@ class PPOTrainer:
             densities.append(output.graph_density)
             edge_probs.append(output.edge_prob_mean)
             hidden = output.next_hidden
-            previous_done = rollout.dones[timestep].any(dim=-1)
+            previous_done = dones[timestep].any(dim=-1)
         return (
             torch.stack(log_probs_pan_zoom),
             torch.stack(log_probs_movement),
-            critic_values,
             torch.stack(entropies_pan_zoom),
             torch.stack(entropies_movement),
             torch.stack(densities),
             torch.stack(edge_probs),
+        )
+
+    def _evaluate_rollout(self, rollout: RolloutBatch):
+        critic_values = self._critic_values(rollout)
+        (
+            log_probs_pan_zoom,
+            log_probs_movement,
+            entropies_pan_zoom,
+            entropies_movement,
+            densities,
+            edge_probs,
+        ) = self._evaluate_actor(rollout)
+        return (
+            log_probs_pan_zoom,
+            log_probs_movement,
+            critic_values,
+            entropies_pan_zoom,
+            entropies_movement,
+            densities,
+            edge_probs,
         )
 
     @staticmethod
@@ -1109,124 +1192,182 @@ class PPOTrainer:
         adv_mov = self._normalize_advantage(
             rollout.task_advantages - self.cost_advantage_weight * rollout.cost_advantages
         )
-        last_stats: Dict[str, float] = {}
+        batch = rollout.observations.size(1)
+        effective_minibatches = min(self.num_minibatches, batch)
+        actor_stopped = False
+        early_stopped = False
+        last_actor_tensors: Dict[str, torch.Tensor] = {}
+        last_comm_loss_tensor: Optional[torch.Tensor] = None
+        last_critic_tensors: Dict[str, torch.Tensor] = {}
+        scheduler = getattr(self.policy, 'scheduler', None)
+        scheduler_disabled = bool(
+            getattr(scheduler, 'freeze_full_graph', False)
+            or getattr(scheduler, 'force_zero_graph', False)
+        )
+        need_expected_grad = self.comm_budget is not None and not scheduler_disabled
         for _ in range(self.ppo_epochs):
-            (
-                new_log_probs_cam,
-                new_log_probs_mov,
-                new_values,
-                entropy_pan_zoom,
-                entropy_movement,
-                densities,
-                edge_probs,
-            ) = self._evaluate_rollout(rollout)
-
-            policy_loss_cam, approx_kl_cam, clip_fraction_cam = self._clipped_surrogate(
-                new_log_probs_cam, rollout.old_log_probs_pan_zoom, adv_cam
-            )
-            policy_loss_mov, approx_kl_mov, clip_fraction_mov = self._clipped_surrogate(
-                new_log_probs_mov, rollout.old_log_probs_movement, adv_mov
-            )
-            policy_loss = policy_loss_cam + policy_loss_mov
-
-            if self.critic is not None and new_values is not None:
-                value_loss_task = self._clipped_value_loss(
-                    new_values[..., 0], rollout.old_values[..., 0], task_targets
-                )
-                value_loss_cost = self._clipped_value_loss(
-                    new_values[..., 1], rollout.old_values[..., 1], cost_targets
-                )
-                value_loss = value_loss_task + value_loss_cost
+            if effective_minibatches == 1:
+                chunks = (None,)
             else:
-                value_loss_task = torch.zeros((), device=policy_loss.device, dtype=policy_loss.dtype)
-                value_loss_cost = torch.zeros((), device=policy_loss.device, dtype=policy_loss.dtype)
-                value_loss = torch.zeros((), device=policy_loss.device, dtype=policy_loss.dtype)
+                perm = torch.randperm(batch, device=rollout.observations.device)
+                chunks = torch.tensor_split(perm, effective_minibatches)
+            epoch_kls: List[torch.Tensor] = []
+            epoch_kls_cam: List[torch.Tensor] = []
+            epoch_kls_mov: List[torch.Tensor] = []
+            for env_idx in chunks:
+                if not actor_stopped:
+                    (
+                        new_log_probs_cam,
+                        new_log_probs_mov,
+                        entropy_pan_zoom,
+                        entropy_movement,
+                        densities,
+                        edge_probs,
+                    ) = self._evaluate_actor(
+                        rollout, env_idx, need_expected_grad=need_expected_grad
+                    )
 
-            entropy_pan_zoom_mean = entropy_pan_zoom.mean()
-            entropy_movement_mean = entropy_movement.mean()
-            entropy_mean = entropy_pan_zoom_mean + entropy_movement_mean
-            # value_coef no longer balances two competing gradients inside one optimiser:
-            # the critic has its own optimiser now, so this only scales the reported loss.
-            loss = policy_loss + self.value_coef * value_loss - self.entropy_coef * entropy_mean
+                    old_cam = self._slice_envs(rollout.old_log_probs_pan_zoom, env_idx, 1)
+                    old_mov = self._slice_envs(rollout.old_log_probs_movement, env_idx, 1)
+                    mb_adv_cam = self._slice_envs(adv_cam, env_idx, 1)
+                    mb_adv_mov = self._slice_envs(adv_mov, env_idx, 1)
 
-            expected_density = edge_probs.mean()
-            comm_loss_value = 0.0
-            comm_loss = None
-            if self.comm_budget is not None and not getattr(
-                getattr(self.policy, 'scheduler', None), 'freeze_full_graph', False
-            ):
-                # lambda is a float, so this adds lambda * d relu(p_bar - rho) / d theta to the
-                # scheduler weights and nothing else (the probability path is detached from
-                # the shared encoder inside GraphScheduler). One-sided ReLU brakes immediately
-                # once p_bar <= comm_budget, preventing multi-epoch overshooting toward zero.
-                comm_loss = self.comm_lambda * F.relu(expected_density - self.comm_budget)
-                comm_loss_value = float(comm_loss.detach())
+                    policy_loss_cam, approx_kl_cam, clip_fraction_cam = self._clipped_surrogate(
+                        new_log_probs_cam, old_cam, mb_adv_cam
+                    )
+                    policy_loss_mov, approx_kl_mov, clip_fraction_mov = self._clipped_surrogate(
+                        new_log_probs_mov, old_mov, mb_adv_mov
+                    )
+                    policy_loss = policy_loss_cam + policy_loss_mov
+                    entropy_pan_zoom_mean = entropy_pan_zoom.mean()
+                    entropy_movement_mean = entropy_movement.mean()
+                    entropy_mean = entropy_pan_zoom_mean + entropy_movement_mean
 
-            # Actor and critic backprop separately. With one shared optimiser a critic
-            # gradient spike used to be clipped by the same global norm as the actor,
-            # silently shrinking the policy step; now neither can touch the other.
-            actor_loss = policy_loss - self.entropy_coef * entropy_mean
-            if comm_loss is not None:
-                actor_loss = actor_loss + comm_loss
-            self.optimizer.zero_grad(set_to_none=True)
-            actor_loss.backward()
-            grad_norm = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
-            self.optimizer.step()
+                    expected_density = edge_probs.mean()
+                    comm_loss = None
+                    if need_expected_grad:
+                        # lambda is a float, so this adds lambda * d relu(p_bar - rho) / d theta to
+                        # the scheduler weights and nothing else (the probability path is detached
+                        # from the shared encoder inside GraphScheduler). One-sided ReLU brakes
+                        # immediately once p_bar <= comm_budget, preventing overshooting toward zero.
+                        comm_loss = self.comm_lambda * F.relu(expected_density - self.comm_budget)
 
-            critic_grad_norm = torch.zeros((), device=grad_norm.device)
-            if self.critic is not None and new_values is not None:
-                self.critic_optimizer.zero_grad(set_to_none=True)
-                value_loss.backward()
-                critic_grad_norm = torch.nn.utils.clip_grad_norm_(
-                    self.critic.parameters(), self.max_grad_norm
-                )
-                self.critic_optimizer.step()
-            approx_kl = approx_kl_cam + approx_kl_mov
-            scale = float(rollout.reward_scale) if rollout.reward_scale else 1.0
-            last_stats = {
-                'loss': float(loss.detach()),
-                'policy_loss': float(policy_loss.detach()),
-                'policy_loss_cam': float(policy_loss_cam.detach()),
-                'policy_loss_mov': float(policy_loss_mov.detach()),
-                'value_loss': float(value_loss.detach()),
-                'value_loss_task': float(value_loss_task.detach()),
-                'value_loss_cost': float(value_loss_cost.detach()),
-                'entropy': float(entropy_mean.detach()),
-                'entropy_pan_zoom': float(entropy_pan_zoom_mean.detach()),
-                'entropy_movement': float(entropy_movement_mean.detach()),
-                'graph_density': float(densities.detach().mean()),
-                'approx_kl': float(approx_kl.detach()),
-                'approx_kl_cam': float(approx_kl_cam.detach()),
-                'approx_kl_mov': float(approx_kl_mov.detach()),
-                'clip_fraction': float(((clip_fraction_cam + clip_fraction_mov) / 2.0).detach()),
-                'clip_fraction_cam': float(clip_fraction_cam.detach()),
-                'clip_fraction_mov': float(clip_fraction_mov.detach()),
-                'grad_norm': float(grad_norm.detach()),
-                'critic_grad_norm': float(critic_grad_norm.detach()),
-                'task_value_std': float(self.task_value_norm.std),
-                'cost_value_std': float(self.cost_value_norm.std),
-                'explained_variance_task': explained_variance_task,
-                'explained_variance_cost': explained_variance_cost,
-                'value_coef': float(self.value_coef),
-                'comm_lambda': float(self.comm_lambda),
-                'comm_loss': comm_loss_value,
-                'expected_density': float(expected_density.detach()),
-                # Raw reward units, so the numbers stay comparable to the previous runs.
-                'mean_task_reward': float(rollout.task_rewards.mean()) / scale,
-                'mean_safety_cost': float(rollout.safety_costs.mean()) / scale,
-                # Breakdown tensors are stored unscaled (raw units) in RolloutBatch.
-                'mean_hit_cost': float(rollout.hit_costs.mean()),
-                'mean_clearance_cost': float(rollout.clearance_costs.mean()),
-                'mean_boundary_cost': float(rollout.boundary_costs.mean()),
+                    actor_loss = policy_loss - self.entropy_coef * entropy_mean
+                    if comm_loss is not None:
+                        actor_loss = actor_loss + comm_loss
+                    self.optimizer.zero_grad(set_to_none=True)
+                    actor_loss.backward()
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        self.policy.parameters(), self.max_grad_norm
+                    )
+                    self.optimizer.step()
+
+                    approx_kl = approx_kl_cam + approx_kl_mov
+                    epoch_kls.append(approx_kl.detach())
+                    epoch_kls_cam.append(approx_kl_cam.detach())
+                    epoch_kls_mov.append(approx_kl_mov.detach())
+                    last_comm_loss_tensor = comm_loss.detach() if comm_loss is not None else None
+                    last_actor_tensors = {
+                        'policy_loss': policy_loss.detach(),
+                        'policy_loss_cam': policy_loss_cam.detach(),
+                        'policy_loss_mov': policy_loss_mov.detach(),
+                        'entropy': entropy_mean.detach(),
+                        'entropy_pan_zoom': entropy_pan_zoom_mean.detach(),
+                        'entropy_movement': entropy_movement_mean.detach(),
+                        'graph_density': densities.detach().mean(),
+                        'approx_kl': approx_kl.detach(),
+                        'approx_kl_cam': approx_kl_cam.detach(),
+                        'approx_kl_mov': approx_kl_mov.detach(),
+                        'clip_fraction': ((clip_fraction_cam + clip_fraction_mov) / 2.0).detach(),
+                        'clip_fraction_cam': clip_fraction_cam.detach(),
+                        'clip_fraction_mov': clip_fraction_mov.detach(),
+                        'grad_norm': grad_norm.detach(),
+                        'expected_density': expected_density.detach(),
+                    }
+
+                # Actor and critic backprop separately. With one shared optimiser a critic
+                # gradient spike used to be clipped by the same global norm as the actor,
+                # silently shrinking the policy step; now neither can touch the other.
+                new_values = self._critic_values(rollout, env_idx)
+                if self.critic is not None and new_values is not None:
+                    old_vals = self._slice_envs(rollout.old_values, env_idx, 1)
+                    mb_task_targets = self._slice_envs(task_targets, env_idx, 1)
+                    mb_cost_targets = self._slice_envs(cost_targets, env_idx, 1)
+                    value_loss_task = self._clipped_value_loss(
+                        new_values[..., 0], old_vals[..., 0], mb_task_targets
+                    )
+                    value_loss_cost = self._clipped_value_loss(
+                        new_values[..., 1], old_vals[..., 1], mb_cost_targets
+                    )
+                    value_loss = value_loss_task + value_loss_cost
+                    self.critic_optimizer.zero_grad(set_to_none=True)
+                    value_loss.backward()
+                    critic_grad_norm = torch.nn.utils.clip_grad_norm_(
+                        self.critic.parameters(), self.max_grad_norm
+                    )
+                    self.critic_optimizer.step()
+                    last_critic_tensors = {
+                        'value_loss': value_loss.detach(),
+                        'value_loss_task': value_loss_task.detach(),
+                        'value_loss_cost': value_loss_cost.detach(),
+                        'critic_grad_norm': critic_grad_norm.detach(),
+                    }
+
+            if not actor_stopped and epoch_kls:
+                epoch_kl = torch.stack(epoch_kls).mean()
+                last_actor_tensors['approx_kl'] = epoch_kl
+                last_actor_tensors['approx_kl_cam'] = torch.stack(epoch_kls_cam).mean()
+                last_actor_tensors['approx_kl_mov'] = torch.stack(epoch_kls_mov).mean()
+                if self.target_kl is not None and float(epoch_kl) > self.target_kl:
+                    # Check KL once per full epoch (aligned with CleanRL) against the rollout's
+                    # initial old_log_probs so every env contributes equally before stopping; only
+                    # the actor halts, while the critic keeps fitting the remaining epochs.
+                    actor_stopped = True
+                    early_stopped = True
+
+        last_actor_stats = {key: float(val) for key, val in last_actor_tensors.items()}
+        last_actor_stats['comm_loss'] = (
+            float(last_comm_loss_tensor) if last_comm_loss_tensor is not None else 0.0
+        )
+        if last_critic_tensors:
+            last_critic_stats = {key: float(val) for key, val in last_critic_tensors.items()}
+        else:
+            last_critic_stats = {
+                'value_loss': 0.0,
+                'value_loss_task': 0.0,
+                'value_loss_cost': 0.0,
+                'critic_grad_norm': 0.0,
             }
-            if self.target_kl is not None and float(approx_kl.detach()) > self.target_kl:
-                # Skip the remaining epochs: the policy has already moved further from the
-                # behaviour policy than the importance-sampling correction can absorb.
-                last_stats['early_stopped'] = 1.0
-                break
-        if self.comm_budget is not None and not getattr(
-            getattr(self.policy, 'scheduler', None), 'freeze_full_graph', False
-        ):
+
+        scale = float(rollout.reward_scale) if rollout.reward_scale else 1.0
+        # value_coef no longer balances two competing gradients inside one optimiser:
+        # the critic has its own optimiser now, so this only scales the reported loss.
+        loss_scalar = (
+            last_actor_stats['policy_loss']
+            + self.value_coef * last_critic_stats['value_loss']
+            - self.entropy_coef * last_actor_stats['entropy']
+        )
+        last_stats: Dict[str, float] = {
+            'loss': loss_scalar,
+            **last_actor_stats,
+            **last_critic_stats,
+            'task_value_std': float(self.task_value_norm.std),
+            'cost_value_std': float(self.cost_value_norm.std),
+            'explained_variance_task': explained_variance_task,
+            'explained_variance_cost': explained_variance_cost,
+            'value_coef': float(self.value_coef),
+            'comm_lambda': float(self.comm_lambda),
+            # Raw reward units, so the numbers stay comparable to the previous runs.
+            'mean_task_reward': float(rollout.task_rewards.mean()) / scale,
+            'mean_safety_cost': float(rollout.safety_costs.mean()) / scale,
+            # Breakdown tensors are stored unscaled (raw units) in RolloutBatch.
+            'mean_hit_cost': float(rollout.hit_costs.mean()),
+            'mean_clearance_cost': float(rollout.clearance_costs.mean()),
+            'mean_boundary_cost': float(rollout.boundary_costs.mean()),
+        }
+        if early_stopped:
+            last_stats['early_stopped'] = 1.0
+        if self.comm_budget is not None and not scheduler_disabled:
             # Dual ascent uses the density the behaviour policy actually produced, i.e. the
             # rollout, not the last epoch of the update, so the multiplier tracks the policy
             # that generated the data.

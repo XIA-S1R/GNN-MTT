@@ -69,12 +69,9 @@ class TorchGreedyTargetPolicy:
         need_new = ~belief_valid | (~has_cargo & ~goal_non_empty)
         any_non_empty = self.non_empty.any(dim=-1, keepdim=True)
 
-        probs = self.non_empty.to(env.dtype) + (~any_non_empty).to(env.dtype)
-        new_goal = torch.multinomial(
-            probs.repeat_interleave(num_t, dim=0),
-            1,
-            generator=env._generator,
-        ).view(batch, num_t)
+        effective_mask = (self.non_empty | ~any_non_empty).unsqueeze(1)
+        scores = self._rand(batch, num_t, num_w).masked_fill(~effective_mask, -1.0)
+        new_goal = scores.argmax(dim=-1)
         new_bits = torch.nn.functional.one_hot(new_goal, num_w).to(torch.int64)
         chosen = need_new & any_non_empty
         cleared = need_new & ~any_non_empty

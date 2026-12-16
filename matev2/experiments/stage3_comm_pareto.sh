@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Stage 3: Communication Budget Pareto Sweep (rho in {0.70, 0.50, 0.30, 0.15})
+# Usage (ONLY after user approval):
+#   BUDGETS="0.70 0.50 0.30 0.15" SEED=0 bash experiments/stage3_comm_pareto.sh
+
+cd /home/sim/matev2
+PYTHON_BIN="${PYTHON_BIN:-/home/sim/venvs/mate_swanlab_20261201/bin/python}"
+ITERS="${ITERS:-800}"
+SEED="${SEED:-0}"
+BUDGETS=(${BUDGETS:-0.70 0.50 0.30 0.15})
+
+for rho in "${BUDGETS[@]}"; do
+  rho_tag="${rho//./p}"
+  RUN_NAME="v3-stage3-budget-${rho_tag}-${ITERS}iter-seed${SEED}"
+  OUTPUT_DIR="runs/${RUN_NAME}"
+  if [[ -f "${OUTPUT_DIR}/checkpoint_latest.pt" ]]; then
+    echo "SKIP existing ${OUTPUT_DIR}"
+    continue
+  fi
+
+  echo "=== START ${RUN_NAME} (comm_budget=${rho}) ==="
+  "$PYTHON_BIN" -u -m mate.algorithms.train \
+    --config MATE-4v8-9-mobile.yaml \
+    --num-envs 16 \
+    --steps 600 \
+    --iterations "$ITERS" \
+    --device cuda \
+    --seed "$SEED" \
+    --learning-rate 2e-3 \
+    --lr-end 4e-4 \
+    --lr-decay-iterations "$ITERS" \
+    --lr-schedule cosine \
+    --scheduler-lr 2e-4 \
+    --scheduler-weight-decay 1e-4 \
+    --ppo-epochs 5 \
+    --num-minibatches 2 \
+    --target-kl 0.06 \
+    --cost-advantage-weight 3.0 \
+    --boundary-overflow-cost 0.4 \
+    --task-completion-bonus 3.0 \
+    --freeze-graph-iterations 30 \
+    --graph-mode learned \
+    --comm-budget "$rho" \
+    --comm-warmup-iterations 50 \
+    --comm-lambda-lr 0.02 \
+    --comm-lambda-max 5.0 \
+    --entropy-coef-start 0.01 \
+    --entropy-coef-end 0.001 \
+    --entropy-decay-iterations 200 \
+    --eval-every 10 \
+    --eval-episodes 16 \
+    --eval-envs 16 \
+    --swanlab \
+    --swanlab-project MultiTargetTracking \
+    --swanlab-workspace AXia_Boy \
+    --swanlab-mode online \
+    --swanlab-name "$RUN_NAME" \
+    --output-dir "$OUTPUT_DIR"
+done

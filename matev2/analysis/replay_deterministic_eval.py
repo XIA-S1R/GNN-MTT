@@ -30,6 +30,7 @@ from mate.env import (
     CLEARANCE_SAFE_MARGIN,
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
+    TASK_COMPLETION_BONUS,
 )
 from mate.multicamera import TorchMultiCamera
 
@@ -41,6 +42,7 @@ SAFETY_DEFAULTS = {
     'boundary_overflow_cost': BOUNDARY_OVERFLOW_COST,
     'boundary_clearance_weight': BOUNDARY_CLEARANCE_WEIGHT,
     'boundary_safe_margin': BOUNDARY_SAFE_MARGIN,
+    'task_completion_bonus': TASK_COMPLETION_BONUS,
 }
 
 
@@ -56,12 +58,15 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
     # returns it reports are not comparable to the training curves.
     safety_kwargs = {key: float(run_args.get(key, default)) for key, default in SAFETY_DEFAULTS.items()}
     env = TorchMultiCamera(
-        config, num_envs=num_envs, device=device, seed=seed, **safety_kwargs
+        config, num_envs=num_envs, device=device, seed=seed, include_state=False, **safety_kwargs
     )
     env.env.auto_reset = False
     observation = env.reset()
     policy = CommunicationPolicy(env.observation_dim).to(device)
     policy.load_state_dict(checkpoint["policy"])
+    graph_mode = run_args.get("graph_mode", "learned")
+    policy.scheduler.force_zero_graph = graph_mode == "zero"
+    policy.scheduler.freeze_full_graph = graph_mode == "full"
     policy.eval()
 
     batch, agents = env.num_envs, env.num_cameras
@@ -117,6 +122,7 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
                 movement_actions=output.action[..., 1],
                 camera_step_size=float(env.env.config.camera_step_size),
                 dtype=observation.dtype,
+                validate=False,
             )
             next_observation, reward, done, info = env.step(camera_action)
             episode_returns += reward.mean(dim=-1)

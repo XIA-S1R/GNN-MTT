@@ -14,7 +14,7 @@ from mate.algorithms.model import (
     MaskedSelfAttention,
     PolicyOutput,
 )
-from mate.algorithms.ppo import PPOTrainer, ValueNorm
+from mate.algorithms.ppo import PPOTrainer, RolloutBuffer, ValueNorm
 from mate.config import load_config
 from mate.multicamera import TorchMultiCamera
 
@@ -667,6 +667,178 @@ class SplitHeadTests(unittest.TestCase):
         for param, ref_grad in zip(policy.parameters(), ref_grads):
             self.assertIsNotNone(param.grad)
             self.assertTrue(torch.allclose(param.grad, ref_grad, atol=1e-5, rtol=1e-5))
+
+    def test_logit_clamp_centers_before_tanh_preventing_same_sign_collapse(self) -> None:
+        scheduler = GraphScheduler(node_features=8, hidden_features=16)
+        neg_pair = torch.tensor([[[-26.0, -55.0]]])
+        clamped_neg = scheduler._clamp_logits(neg_pair, scheduler.logit_clamp)
+        self.assertAlmostEqual(float(clamped_neg[0, 0, 0]), 3.0, places=3)
+        self.assertAlmostEqual(float(clamped_neg[0, 0, 1]), -3.0, places=3)
+        self.assertAlmostEqual(float(clamped_neg.sum()), 0.0, places=5)
+        self.assertEqual(int(clamped_neg.argmax(dim=-1).item()), 0)
+
+        pos_pair = torch.tensor([[[26.0, 55.0]]])
+        clamped_pos = scheduler._clamp_logits(pos_pair, scheduler.logit_clamp)
+        self.assertAlmostEqual(float(clamped_pos[0, 0, 0]), -3.0, places=3)
+        self.assertAlmostEqual(float(clamped_pos[0, 0, 1]), 3.0, places=3)
+        self.assertAlmostEqual(float(clamped_pos.sum()), 0.0, places=5)
+        self.assertEqual(int(clamped_pos.argmax(dim=-1).item()), 1)
+
+    def test_env_minibatch_update_and_actor_only_kl_early_stop(self) -> None:
+        config = load_config('MATE-4v8-9.yaml', max_episode_steps=2)
+        env = TorchMultiCamera(config, num_envs=4, device='cpu', seed=7)
+        policy = CommunicationPolicy(env.observation_dim, hidden_dim=16, gat_dim=16, action_dim=25)
+        trainer = PPOTrainer(
+            policy,
+            env,
+            ppo_epochs=3,
+            num_minibatches=4,
+            target_kl=1e-9,
+            scheduler_weight_decay=1e-4,
+        )
+        self.assertAlmostEqual(trainer.optimizer.param_groups[1]['weight_decay'], 1e-4)
+
+        counts = {'actor': 0, 'critic': 0}
+        orig_actor_step = trainer.optimizer.step
+        orig_critic_step = trainer.critic_optimizer.step
+
+        def count_actor_step(*args, **kwargs):
+            counts['actor'] += 1
+            return orig_actor_step(*args, **kwargs)
+
+        def count_critic_step(*args, **kwargs):
+            counts['critic'] += 1
+            return orig_critic_step(*args, **kwargs)
+
+        trainer.optimizer.step = count_actor_step
+        trainer.critic_optimizer.step = count_critic_step
+
+        rollout = trainer.collect_rollout(steps=2)
+        stats = trainer.update(rollout)
+        self.assertEqual(stats.get('early_stopped'), 1.0)
+        # Epoch-end KL check lets epoch 0 finish all 4 minibatches before halting the actor,
+        # while the critic keeps running through all 3 epochs * 4 minibatches = 12 steps.
+        self.assertGreaterEqual(counts['actor'], 4)
+        self.assertEqual(counts['actor'] % 4, 0)
+        self.assertLess(counts['actor'], 12)
+        self.assertEqual(counts['critic'], 12)
+
+    def test_graph_scheduler_zero_mode_and_need_expected_grad_parity(self) -> None:
+        torch.manual_seed(31)
+        policy = CommunicationPolicy(12, hidden_dim=16, gat_dim=16, key_dim=16, action_dim=25)
+        observation = torch.randn(2, 4, 12)
+        actions = torch.randint(0, 25, (3, 2, 4, 2))
+        obs_seq = torch.randn(3, 2, 4, 12)
+        noise_seq = torch.randn(3, 2, 12, 2)
+
+        policy.scheduler.force_zero_graph = True
+        zero_out = policy(observation)
+        self.assertTrue(torch.equal(zero_out.graph, torch.zeros_like(zero_out.graph)))
+        self.assertTrue(torch.equal(zero_out.edge_prob_mean, torch.zeros(2)))
+        self.assertTrue(torch.equal(zero_out.message, torch.zeros_like(zero_out.message)))
+        policy.scheduler.force_zero_graph = False
+
+        out_with_grad = policy.evaluate_actions_sequence(
+            obs_seq, actions, gumbel_noise=noise_seq, need_expected_grad=True
+        )
+        out_no_grad = policy.evaluate_actions_sequence(
+            obs_seq, actions, gumbel_noise=noise_seq, need_expected_grad=False
+        )
+        self.assertTrue(torch.allclose(out_with_grad.edge_prob_mean, out_no_grad.edge_prob_mean, atol=1e-6))
+        self.assertTrue(torch.allclose(out_with_grad.log_prob, out_no_grad.log_prob, atol=1e-6))
+        self.assertTrue(out_with_grad.edge_prob_mean.requires_grad)
+        self.assertFalse(out_no_grad.edge_prob_mean.requires_grad)
+
+    def test_rollout_buffer_as_batch_segmented_episode_stats_match_staggered_resets(self) -> None:
+        steps, envs, agents = 5, 3, 2
+        buf = RolloutBuffer(initial_hidden=torch.zeros(envs, agents, 4))
+        tasks_per_step = torch.arange(steps * envs * agents, dtype=torch.float32).view(steps, envs, agents)
+        costs_per_step = torch.full((steps, envs, agents), 0.5)
+        dones = torch.zeros(steps, envs, agents, dtype=torch.bool)
+        dones[1, 0, :] = True
+        dones[1, 2, :] = True
+        dones[3, 1, :] = True
+        dones[4, 0, :] = True
+        zeros_e = torch.zeros(envs)
+        zeros_ea = torch.zeros(envs, agents)
+        zeros_ea2 = torch.zeros(envs, agents, 2)
+        for t in range(steps):
+            buf.add(
+                observation=torch.zeros(envs, agents, 6),
+                action=torch.zeros(envs, agents, 2, dtype=torch.int64),
+                task_reward=tasks_per_step[t],
+                safety_cost=costs_per_step[t],
+                hit_cost=zeros_ea,
+                clearance_cost=zeros_ea,
+                boundary_cost=zeros_ea,
+                done=dones[t],
+                terminated=dones[t, :, 0],
+                truncated=zeros_e.bool(),
+                bootstrap_value=zeros_ea2,
+                old_log_prob=zeros_ea,
+                old_log_prob_pan_zoom=zeros_ea,
+                old_log_prob_movement=zeros_ea,
+                old_value=zeros_ea2,
+                gumbel_noise=torch.zeros(envs, agents * (agents - 1), 2),
+                graph_density=zeros_e,
+                collision=zeros_e.bool(),
+                obstacle_collision=zeros_e.bool(),
+                inter_uav_collision=zeros_e.bool(),
+                boundary_crossing=zeros_e.bool(),
+                collision_count=zeros_e.to(torch.int64),
+                collision_step=zeros_e.to(torch.int64),
+                tracking_progress=zeros_e,
+                instant_coverage_rate=zeros_e,
+                success_rate=zeros_e,
+                mean_coverage_rate=zeros_e,
+                edge_prob_mean=zeros_e,
+            )
+        buf.finish(torch.zeros(envs, agents, 6), zeros_ea2)
+        batch = buf.as_batch(gamma=0.99, gae_lambda=0.95)
+        self.assertEqual(batch.completed_episode_lengths.tolist(), [2, 2, 4, 3])
+        team_tasks = tasks_per_step.mean(dim=-1)
+        expected_tasks = [
+            float(team_tasks[:2, 0].sum()),
+            float(team_tasks[:2, 2].sum()),
+            float(team_tasks[:4, 1].sum()),
+            float(team_tasks[2:5, 0].sum()),
+        ]
+        self.assertTrue(
+            torch.allclose(batch.completed_episode_task_returns, torch.tensor(expected_tasks))
+        )
+        expected_costs = [1.0, 1.0, 2.0, 1.5]
+        self.assertTrue(
+            torch.allclose(batch.completed_episode_safety_costs, torch.tensor(expected_costs))
+        )
+
+    def test_gumbel_max_sampling_and_uniform_choice_match_exact_distributions(self) -> None:
+        from mate.env import TorchMultiAgentTracking
+
+        torch.manual_seed(123)
+        raw_logits = torch.tensor([[1.2, -0.5, 0.3, -1.8, 0.8], [-0.4, 1.5, -0.9, 0.2, 0.0]])
+        logits = raw_logits.view(1, 1, 2, 5).expand(20_000, 1, 2, 5).clone()
+        graph = torch.zeros(20_000, 1, 1)
+        actions, _, _, _, _, _, _, _ = CommunicationPolicy._decode_distributions(
+            logits, graph, deterministic=False
+        )
+        for head in (0, 1):
+            counts = torch.bincount(actions[:, 0, head], minlength=5).float() / 20_000.0
+            expected = torch.softmax(raw_logits[head], dim=-1)
+            self.assertTrue(
+                torch.allclose(counts, expected, atol=0.02),
+                f'head={head} empirical={counts.tolist()} expected={expected.tolist()}',
+            )
+
+        env = TorchMultiAgentTracking('MATE-4v8-9.yaml', num_envs=20_000, device='cpu', seed=77)
+        mask = torch.tensor([[True, False, True, False]]).expand(20_000, 4)
+        chosen = env._choice_uniform(mask)
+        freq = torch.bincount(chosen, minlength=4).float() / 20_000.0
+        self.assertTrue(torch.allclose(freq, torch.tensor([0.5, 0.0, 0.5, 0.0]), atol=0.02))
+
+        empty_mask = torch.zeros(20_000, 4, dtype=torch.bool)
+        fallback = env._choice_uniform(empty_mask)
+        freq_empty = torch.bincount(fallback, minlength=4).float() / 20_000.0
+        self.assertTrue(torch.allclose(freq_empty, torch.full((4,), 0.25), atol=0.02))
 
 
 if __name__ == '__main__':

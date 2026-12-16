@@ -27,12 +27,15 @@ class TorchMultiCamera:
         coefficients: Optional[Dict[str, float]] = None,
         reduction: str = 'mean',
         target_noise_scale: float = 0.5,
+        include_state: bool = True,
         **kwargs,
     ) -> None:
         if 'levels' in kwargs:
             raise TypeError(
                 '`levels` was removed: Camera actions are now four-dimensional and continuous.'
             )
+        kwargs.setdefault('compute_target_obs', False)
+        self.include_state = bool(include_state)
         self.env = TorchMultiAgentTracking(
             config, num_envs=num_envs, device=device, dtype=dtype, seed=seed, auto_reset=True,
             **kwargs,
@@ -129,7 +132,8 @@ class TorchMultiCamera:
         dones = done.unsqueeze(-1).expand(-1, self.num_cameras)
         # Post-step (and post-auto-reset) global state, i.e. s_{t+1}. Kept in ``info`` so the
         # trainer can build its state buffer without re-reading env internals.
-        info['state'] = self.state()
+        if self.include_state:
+            info['state'] = self.state()
         return observations, rewards, dones, info
 
     def __str__(self) -> str:

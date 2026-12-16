@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import math
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import torch
 
@@ -21,6 +22,7 @@ from mate.env import (
     CLEARANCE_SAFE_MARGIN,
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
+    TASK_COMPLETION_BONUS,
 )
 from mate.multicamera import TorchMultiCamera
 
@@ -43,6 +45,7 @@ def evaluate_policy(
         num_envs=num_envs,
         device=device,
         seed=seed,
+        include_state=False,
         **(safety_kwargs or {}),
     )
     observation = env.reset()
@@ -66,9 +69,15 @@ def evaluate_policy(
     episode_inter_uav = torch.zeros(num_envs, device=device, dtype=torch.bool)
     episode_boundary = torch.zeros(num_envs, device=device, dtype=torch.bool)
     episode_contact_steps = torch.zeros(num_envs, device=device, dtype=torch.int64)
+    # Per-agent obstacle touches summed over the episode. The episode-level flag below is
+    # "any agent touched once", which saturates at 1.0 for any non-trivial policy and hides
+    # progress on obstacle avoidance; this counts (agent, step) pairs instead.
+    episode_obstacle_agent_steps = torch.zeros(
+        num_envs, device=device, dtype=torch.int64
+    )
     records: List[Dict[str, float]] = []
-    graph_density_sum = 0.0
-    expected_density_sum = 0.0
+    graph_density_sum = torch.zeros((), device=device, dtype=torch.float64)
+    expected_density_sum = torch.zeros((), device=device, dtype=torch.float64)
     graph_density_steps = 0
     max_steps = env.env.max_episode_steps * (math.ceil(episodes / num_envs) + 1)
 
@@ -89,6 +98,7 @@ def evaluate_policy(
                 movement_actions=output.action[..., 1],
                 camera_step_size=float(env.env.config.camera_step_size),
                 dtype=observation.dtype,
+                validate=False,
             )
             next_observation, reward, done, info = env.step(camera_action)
             # Rewards are per agent now, so the team objective is their mean, not agent 0.
@@ -102,49 +112,58 @@ def evaluate_policy(
             episode_contact |= info['collision']
             episode_contact_steps += info['collision'].to(torch.int64)
             episode_obstacle |= info['collision_obstacle']
+            episode_obstacle_agent_steps += info['agent_collision_obstacle'].to(torch.int64).sum(dim=-1)
             episode_inter_uav |= info['collision_inter_uav']
             episode_boundary |= info['boundary_crossing']
-            graph_density_sum += float(output.graph_density.mean())
-            expected_density_sum += float(output.edge_prob_mean.mean())
+            graph_density_sum += output.graph_density.mean().to(torch.float64)
+            expected_density_sum += output.edge_prob_mean.mean().to(torch.float64)
             graph_density_steps += 1
 
-            done_rows = done[:, 0].bool()
-            for row in done_rows.nonzero(as_tuple=False).flatten().tolist():
-                records.append(
-                    {
-                        'return': float(episode_returns[row]),
-                        'task_return': float(episode_task_returns[row]),
-                        'safety_cost': float(episode_safety_costs[row]),
-                        'hit_cost': float(episode_hit_costs[row]),
-                        'clearance_cost': float(episode_clearance_costs[row]),
-                        'boundary_cost': float(episode_boundary_costs[row]),
-                        'length': float(episode_lengths[row]),
-                        'collision': float(episode_contact[row]),
-                        'collision_obstacle': float(episode_obstacle[row]),
-                        'collision_inter_uav': float(episode_inter_uav[row]),
-                        'boundary_crossing': float(episode_boundary[row]),
-                        'contact_steps': float(episode_contact_steps[row]),
-                        'terminated': float(info['terminated'][row]),
-                        'mean_coverage_rate': float(info['mean_coverage_rate'][row]),
-                        'instant_coverage_rate': float(info['instant_coverage_rate'][row]),
-                        'success_rate': float(info['success_rate'][row]),
-                        'tracking_progress': float(info['tracking_progress'][row]),
-                    }
-                )
-                episode_returns[row] = 0.0
-                episode_task_returns[row] = 0.0
-                episode_safety_costs[row] = 0.0
-                episode_hit_costs[row] = 0.0
-                episode_clearance_costs[row] = 0.0
-                episode_boundary_costs[row] = 0.0
-                episode_lengths[row] = 0
-                episode_contact[row] = False
-                episode_obstacle[row] = False
-                episode_inter_uav[row] = False
-                episode_boundary[row] = False
-                episode_contact_steps[row] = 0
-                if len(records) >= episodes:
-                    break
+            if 'done_indices' in info:
+                for row in info['done_indices'].tolist():
+                    records.append(
+                        {
+                            'return': float(episode_returns[row]),
+                            'task_return': float(episode_task_returns[row]),
+                            'safety_cost': float(episode_safety_costs[row]),
+                            'hit_cost': float(episode_hit_costs[row]),
+                            'clearance_cost': float(episode_clearance_costs[row]),
+                            'boundary_cost': float(episode_boundary_costs[row]),
+                            'length': float(episode_lengths[row]),
+                            'collision': float(episode_contact[row]),
+                            'collision_obstacle': float(episode_obstacle[row]),
+                            'collision_inter_uav': float(episode_inter_uav[row]),
+                            'boundary_crossing': float(episode_boundary[row]),
+                            'contact_steps': float(episode_contact_steps[row]),
+                            'agent_obstacle_step_rate': float(
+                                episode_obstacle_agent_steps[row]
+                            )
+                            / max(float(episode_lengths[row]) * env.num_cameras, 1.0),
+                            'terminated': float(info['terminated'][row]),
+                            'mean_coverage_rate': float(info['mean_coverage_rate'][row]),
+                            'instant_coverage_rate': float(info['instant_coverage_rate'][row]),
+                            'success_rate': float(info['success_rate'][row]),
+                            'raw_success_rate': float(
+                                info.get('raw_success_rate', info['success_rate'])[row]
+                            ),
+                            'tracking_progress': float(info['tracking_progress'][row]),
+                        }
+                    )
+                    episode_returns[row] = 0.0
+                    episode_task_returns[row] = 0.0
+                    episode_safety_costs[row] = 0.0
+                    episode_hit_costs[row] = 0.0
+                    episode_clearance_costs[row] = 0.0
+                    episode_boundary_costs[row] = 0.0
+                    episode_lengths[row] = 0
+                    episode_contact[row] = False
+                    episode_obstacle[row] = False
+                    episode_inter_uav[row] = False
+                    episode_boundary[row] = False
+                    episode_contact_steps[row] = 0
+                    episode_obstacle_agent_steps[row] = 0
+                    if len(records) >= episodes:
+                        break
 
             observation = next_observation
             hidden = output.next_hidden
@@ -163,6 +182,8 @@ def evaluate_policy(
     def mean(key: str) -> float:
         return sum(row[key] for row in records) / len(records)
 
+    graph_density_mean = float(graph_density_sum) / max(graph_density_steps, 1)
+    expected_density_mean = float(expected_density_sum) / max(graph_density_steps, 1)
     return {
         'eval_episodes': float(len(records)),
         'eval_mean_return': mean('return'),
@@ -174,6 +195,7 @@ def evaluate_policy(
         'eval_mean_length': mean('length'),
         'eval_collision_rate': mean('collision'),
         'eval_obstacle_collision_rate': mean('collision_obstacle'),
+        'eval_agent_obstacle_step_rate': mean('agent_obstacle_step_rate'),
         'eval_inter_uav_collision_rate': mean('collision_inter_uav'),
         'eval_boundary_crossing_rate': mean('boundary_crossing'),
         'eval_contact_steps': mean('contact_steps'),
@@ -181,9 +203,10 @@ def evaluate_policy(
         'eval_mean_coverage_rate': mean('mean_coverage_rate'),
         'eval_instant_coverage_rate': mean('instant_coverage_rate'),
         'eval_success_rate': mean('success_rate'),
+        'eval_raw_success_rate': mean('raw_success_rate'),
         'eval_tracking_progress': mean('tracking_progress'),
-        'eval_graph_density': graph_density_sum / max(graph_density_steps, 1),
-        'eval_expected_density': expected_density_sum / max(graph_density_steps, 1),
+        'eval_graph_density': graph_density_mean,
+        'eval_expected_density': expected_density_mean,
     }
 
 
@@ -202,6 +225,80 @@ def _save_checkpoint(path: Path, payload: Dict[str, object]) -> None:
     temporary.replace(path)
 
 
+_SWANLAB_SKIP = {
+    'iteration', 'seed', 'num_envs', 'rollout_steps', 'environment_transitions',
+    'agent_transitions', 'entropy_schedule_step', 'best_eval_iteration',
+    'eval_seed', 'eval_episodes',
+}
+
+
+def _swanlab_payload(record: Dict[str, object]) -> Dict[str, float]:
+    """Finite scalar fields of one training record as SwanLab metrics (step = iteration)."""
+
+    payload: Dict[str, float] = {}
+    for key, value in record.items():
+        if key in _SWANLAB_SKIP:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        numeric = float(value)
+        if math.isfinite(numeric):
+            payload[key] = numeric
+    payload['is_evaluation'] = 1.0 if 'eval_success_rate' in record else 0.0
+    return payload
+
+
+def _init_swanlab(
+    *,
+    enabled: bool,
+    project: str,
+    workspace: Optional[str],
+    experiment_name: str,
+    mode: str,
+    config: Dict[str, object],
+) -> Optional[Any]:
+    """Initialize the standard SwanLab SDK run when requested."""
+
+    if not enabled:
+        return None
+    try:
+        import swanlab
+    except ImportError as exc:
+        raise RuntimeError(
+            'SwanLab tracking was requested, but the SDK is not installed. '
+            'Install it with `python -m pip install swanlab`.'
+        ) from exc
+    init_parameters = inspect.signature(swanlab.init).parameters
+    init_kwargs: Dict[str, object] = {
+        'project': project,
+        'config': config,
+    }
+    if workspace:
+        init_kwargs['workspace'] = workspace
+    if 'name' in init_parameters:
+        init_kwargs['name'] = experiment_name
+    else:
+        init_kwargs['experiment_name'] = experiment_name
+    if 'mode' in init_parameters:
+        mode_choices = getattr(init_parameters['mode'].annotation, '__args__', ())
+        resolved_mode = mode
+        if mode == 'online' and 'cloud' in mode_choices and 'online' not in mode_choices:
+            resolved_mode = 'cloud'
+        init_kwargs['mode'] = resolved_mode
+    if 'on_online_error' in init_parameters:
+        init_kwargs['on_online_error'] = 'raise'
+    swanlab.init(**init_kwargs)
+    return swanlab
+
+
+def _log_swanlab(swanlab: Optional[Any], record: Dict[str, object]) -> None:
+    if swanlab is None:
+        return
+    payload = _swanlab_payload(record)
+    if payload:
+        swanlab.log(payload, step=int(record['iteration']))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description='Train the MATE communication policy with PPO.')
     parser.add_argument('--config', default='MATE-4v8-9.yaml')
@@ -217,6 +314,36 @@ def main() -> None:
         default=2e-4,
         help='separate Adam learning rate for policy.scheduler (edge_mlp) to prevent single-update collapse',
     )
+    parser.add_argument(
+        '--scheduler-weight-decay',
+        type=float,
+        default=1e-4,
+        help='Adam weight decay applied to policy.scheduler to prevent logit drift into saturation',
+    )
+    parser.add_argument(
+        '--num-minibatches',
+        type=int,
+        default=4,
+        help='number of environment-dimension minibatches per PPO epoch (keeps sequences intact)',
+    )
+    parser.add_argument(
+        '--lr-end',
+        type=float,
+        default=None,
+        help='optional final actor learning rate for annealing; None keeps learning rates constant',
+    )
+    parser.add_argument(
+        '--lr-decay-iterations',
+        type=int,
+        default=None,
+        help='iterations over which learning rates anneal to --lr-end; defaults to --iterations',
+    )
+    parser.add_argument(
+        '--lr-schedule',
+        choices=('cosine', 'linear'),
+        default='cosine',
+        help='learning rate annealing curve when --lr-end is set',
+    )
     parser.add_argument('--ppo-epochs', type=int, default=5)
     parser.add_argument(
         '--cost-advantage-weight',
@@ -228,7 +355,7 @@ def main() -> None:
         '--target-kl',
         type=float,
         default=None,
-        help='optional Schulman k3 KL threshold that stops the remaining PPO epochs; None disables',
+        help='optional epoch-mean Schulman k3 KL threshold checked at the end of each PPO epoch (stops remaining actor epochs only); None disables',
     )
     parser.add_argument(
         '--collision-hit-cost',
@@ -273,6 +400,12 @@ def main() -> None:
         help='distance from the terrain wall within which the boundary potential is active',
     )
     parser.add_argument(
+        '--task-completion-bonus',
+        type=float,
+        default=TASK_COMPLETION_BONUS,
+        help='team reward bonus awarded once when a target reaches checking_step (Psi_m)',
+    )
+    parser.add_argument(
         '--comm-budget',
         type=float,
         default=None,
@@ -304,7 +437,7 @@ def main() -> None:
     parser.add_argument('--entropy-decay-iterations', type=int)
     parser.add_argument('--eval-every', type=int, default=1)
     parser.add_argument('--eval-episodes', type=int, default=8)
-    parser.add_argument('--eval-envs', type=int, default=4)
+    parser.add_argument('--eval-envs', type=int, default=8)
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--resume', type=Path)
     parser.add_argument(
@@ -338,6 +471,26 @@ def main() -> None:
             'which communication is certainly available; 0 disables the freeze'
         ),
     )
+    parser.add_argument(
+        '--graph-mode',
+        choices=('learned', 'full', 'zero'),
+        default='learned',
+        help='communication topology mode: learned Gumbel scheduler, always-full graph, or zero-communication isolated policy',
+    )
+    parser.add_argument(
+        '--swanlab',
+        action='store_true',
+        help='log metrics directly to SwanLab during training.',
+    )
+    parser.add_argument('--swanlab-project', default='MultiTargetTracking')
+    parser.add_argument('--swanlab-workspace', default='AXia_Boy')
+    parser.add_argument('--swanlab-name')
+    parser.add_argument(
+        '--swanlab-mode',
+        choices=('online', 'offline', 'local'),
+        default='online',
+        help='SwanLab SDK mode used when --swanlab is enabled.',
+    )
     args = parser.parse_args()
 
     if min(args.num_envs, args.steps, args.iterations, args.ppo_epochs) <= 0:
@@ -350,6 +503,14 @@ def main() -> None:
         parser.error('comm-lambda-lr, comm-lambda-max, and comm-warmup-iterations must be nonnegative.')
     if args.scheduler_lr < 0:
         parser.error('scheduler-lr must be nonnegative.')
+    if args.scheduler_weight_decay < 0:
+        parser.error('scheduler-weight-decay must be nonnegative.')
+    if args.num_minibatches <= 0:
+        parser.error('num-minibatches must be positive.')
+    if args.lr_end is not None and args.lr_end < 0:
+        parser.error('lr-end must be nonnegative.')
+    if args.lr_decay_iterations is not None and args.lr_decay_iterations <= 0:
+        parser.error('lr-decay-iterations must be positive.')
     if args.cost_advantage_weight < 0:
         parser.error('cost-advantage-weight must be nonnegative.')
     if args.target_kl is not None and args.target_kl <= 0:
@@ -364,6 +525,7 @@ def main() -> None:
         'boundary_overflow_cost': args.boundary_overflow_cost,
         'boundary_clearance_weight': args.boundary_clearance_weight,
         'boundary_safe_margin': args.boundary_safe_margin,
+        'task_completion_bonus': args.task_completion_bonus,
     }
     if any(value < 0 for value in safety_kwargs.values()):
         parser.error('every safety-cost weight must be nonnegative.')
@@ -395,6 +557,8 @@ def main() -> None:
         env,
         learning_rate=args.learning_rate,
         scheduler_lr=args.scheduler_lr,
+        scheduler_weight_decay=args.scheduler_weight_decay,
+        num_minibatches=args.num_minibatches,
         ppo_epochs=args.ppo_epochs,
         entropy_coef=0.0,
         normalize_returns=not args.no_return_normalization,
@@ -470,9 +634,53 @@ def main() -> None:
     if not config_path.exists():
         config_path.write_text(json.dumps(config_record, indent=2), encoding='utf-8')
 
+    swanlab = _init_swanlab(
+        enabled=args.swanlab,
+        project=args.swanlab_project,
+        workspace=args.swanlab_workspace,
+        experiment_name=args.swanlab_name or output_dir.name,
+        mode=args.swanlab_mode,
+        config=config_record,
+    )
+
+    base_actor_lrs = (
+        [args.learning_rate, args.scheduler_lr]
+        if len(trainer.optimizer.param_groups) == 2
+        else [args.learning_rate]
+    )
+    base_critic_lr = args.learning_rate if args.critic_lr is None else float(args.critic_lr)
+    lr_decay_iters = (
+        args.lr_decay_iterations if args.lr_decay_iterations is not None else args.iterations
+    )
+    lr_end_ratio = (
+        (args.lr_end / args.learning_rate)
+        if args.lr_end is not None and args.learning_rate > 0.0
+        else 1.0
+    )
+
     for iteration in range(start_iteration + 1, start_iteration + args.iterations + 1):
-        # ``iteration`` is absolute, so a resumed run unfreezes at the same point.
-        policy.scheduler.freeze_full_graph = iteration <= args.freeze_graph_iterations
+        if args.graph_mode == 'zero':
+            policy.scheduler.force_zero_graph = True
+            policy.scheduler.freeze_full_graph = False
+        elif args.graph_mode == 'full':
+            policy.scheduler.force_zero_graph = False
+            policy.scheduler.freeze_full_graph = True
+        else:
+            # ``iteration`` is absolute, so a resumed run unfreezes at the same point.
+            policy.scheduler.force_zero_graph = False
+            policy.scheduler.freeze_full_graph = iteration <= args.freeze_graph_iterations
+        if args.lr_end is not None:
+            lr_progress = min((iteration - 1) / max(lr_decay_iters - 1, 1), 1.0)
+            if args.lr_schedule == 'cosine':
+                decay = 0.5 * (1.0 + math.cos(math.pi * lr_progress))
+            else:
+                decay = 1.0 - lr_progress
+            lr_factor = lr_end_ratio + (1.0 - lr_end_ratio) * decay
+            for group, base_lr in zip(trainer.optimizer.param_groups, base_actor_lrs):
+                group['lr'] = base_lr * lr_factor
+            if trainer.critic_optimizer is not None:
+                for group in trainer.critic_optimizer.param_groups:
+                    group['lr'] = base_critic_lr * lr_factor
         start_time = time.perf_counter()
         entropy_schedule_step += 1
         schedule_progress = min(
@@ -489,10 +697,13 @@ def main() -> None:
             'rollout_steps': args.steps,
             'environment_transitions': args.num_envs * args.steps,
             'agent_transitions': args.num_envs * args.steps * env.num_cameras,
+            'learning_rate': float(trainer.optimizer.param_groups[0]['lr']),
             'entropy_coef': trainer.entropy_coef,
             'entropy_schedule_step': entropy_schedule_step,
             **stats,
         }
+        if trainer.critic_optimizer is not None:
+            record['critic_learning_rate'] = float(trainer.critic_optimizer.param_groups[0]['lr'])
 
         if args.eval_every and iteration % args.eval_every == 0:
             evaluation = evaluate_policy(
@@ -513,6 +724,7 @@ def main() -> None:
         with metrics_path.open('a', encoding='utf-8') as stream:
             stream.write(json.dumps(record, ensure_ascii=False) + '\n')
             stream.flush()
+        _log_swanlab(swanlab, record)
 
         payload: Dict[str, object] = {
             'iteration': iteration,
@@ -549,6 +761,8 @@ def main() -> None:
             _save_checkpoint(output_dir / 'checkpoint_best.pt', payload)
         print(json.dumps(record, ensure_ascii=False), flush=True)
 
+    if swanlab is not None:
+        swanlab.finish()
     print(f'Artifacts saved in: {output_dir.resolve()}')
 
 

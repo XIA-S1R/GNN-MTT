@@ -9,7 +9,7 @@ from mate.algorithms.model import CommunicationPolicy
 from mate.algorithms.ppo import ReturnScaler, compute_gae
 from mate.constants import TERRAIN_SIZE
 from mate.env import TorchMultiAgentTracking
-from mate.geometry import clip_norm
+from mate.geometry import _obstruct_steps_sequential, clip_norm, obstruct_steps
 
 
 def make_env(num_envs: int = 1, *, auto_reset: bool = False) -> TorchMultiAgentTracking:
@@ -450,6 +450,118 @@ class SafetyCostTests(unittest.TestCase):
             places=6,
         )
         self.no_overflow[0, 0] = 0.0
+
+
+class SuccessRateAndBonusTests(unittest.TestCase):
+    def test_success_rate_excludes_short_tail_attempts(self) -> None:
+        env = make_env()
+        env.total_task_attempts[0] = 4
+        env.successful_task_count[0] = 2
+        # One active attempt with < Psi_m elapsed steps (physically impossible to finish yet),
+        # and one active attempt with >= Psi_m elapsed steps (had a full budget).
+        env.active_tracking_tasks[0, 0] = True
+        env.task_elapsed_steps[0, 0] = env.checking_step_threshold - 1
+        env.active_tracking_tasks[0, 1] = True
+        env.task_elapsed_steps[0, 1] = env.checking_step_threshold
+
+        env._observe(None)
+        self.assertAlmostEqual(float(env.raw_success_rate[0]), 2.0 / 4.0, places=6)
+        self.assertAlmostEqual(float(env.success_rate[0]), 2.0 / 3.0, places=6)
+
+        # If every attempt so far is an ineligible short tail, success_rate stays 0.0.
+        env.total_task_attempts[0] = 1
+        env.successful_task_count[0] = 0
+        env.active_tracking_tasks[0].zero_()
+        env.active_tracking_tasks[0, 0] = True
+        env.task_elapsed_steps[0, 0] = 5
+        env._observe(None)
+        self.assertEqual(float(env.raw_success_rate[0]), 0.0)
+        self.assertEqual(float(env.success_rate[0]), 0.0)
+
+    def test_task_completion_bonus_fires_once_on_threshold_reached(self) -> None:
+        env = TorchMultiAgentTracking(
+            'MATE-4v8-9.yaml', num_envs=1, device='cpu', seed=17, auto_reset=False,
+            task_completion_bonus=3.0,
+        )
+        env.reset()
+        env.active_tracking_tasks[0].zero_()
+        env.active_tracking_tasks[0, 0] = True
+        env.consecutive_tracked_steps[0, 0] = env.checking_step_threshold - 2
+        env.camera_target_view_mask[0].zero_()
+        env.camera_target_view_mask[0, 0, 0] = True
+        env.tracked_bits[0].zero_()
+        env.tracked_bits[0, 0] = True
+
+        # Step Psi_m - 1: dense coverage reward (= 1.0) only, no completion bonus yet.
+        r_before = env._apply_tracking_side_effects()
+        self.assertAlmostEqual(float(r_before[0]), 1.0, places=6)
+        self.assertEqual(int(env.successful_task_count[0]), 0)
+
+        # Step Psi_m: dense coverage reward (= 1.0) + completion bonus (= 3.0).
+        r_complete = env._apply_tracking_side_effects()
+        self.assertAlmostEqual(float(r_complete[0]), 4.0, places=6)
+        self.assertEqual(int(env.successful_task_count[0]), 1)
+        self.assertFalse(bool(env.active_tracking_tasks[0, 0]))
+
+        # Subsequent step: task is already inactive, so neither tracking reward nor bonus fires.
+        r_after = env._apply_tracking_side_effects()
+        self.assertEqual(float(r_after[0]), 0.0)
+
+
+class OptimizationEquivalenceTests(unittest.TestCase):
+    def test_obstruct_steps_vectorized_matches_sequential_including_multi_hit(self) -> None:
+        torch.manual_seed(23)
+        origins = torch.empty(4, 8, 2).uniform_(-800.0, 800.0)
+        steps = torch.empty(4, 8, 2).uniform_(-25.0, 25.0)
+        centers = torch.empty(4, 13, 2).uniform_(-800.0, 800.0)
+        radii = torch.empty(4, 13).uniform_(25.0, 60.0)
+        self.assertTrue(
+            torch.allclose(
+                obstruct_steps(origins, steps, centers, radii),
+                _obstruct_steps_sequential(origins, steps, centers, radii),
+                atol=1e-6,
+            )
+        )
+
+        # Force multiple overlapping circles along a single step so the multi-hit fallback runs.
+        multi_origins = torch.tensor([[[0.0, 0.0]]])
+        multi_steps = torch.tensor([[[20.0, 0.0]]])
+        multi_centers = torch.tensor([[[12.0, 0.0], [15.0, 1.0]]])
+        multi_radii = torch.tensor([[5.0, 5.0]])
+        self.assertTrue(
+            torch.allclose(
+                obstruct_steps(multi_origins, multi_steps, multi_centers, multi_radii),
+                _obstruct_steps_sequential(multi_origins, multi_steps, multi_centers, multi_radii),
+                atol=1e-6,
+            )
+        )
+
+    def test_compute_target_obs_false_preserves_camera_obs_and_rewards(self) -> None:
+        env_full = TorchMultiAgentTracking(
+            'MATE-4v8-9-mobile.yaml', num_envs=2, device='cpu', seed=99, compute_target_obs=True
+        )
+        env_fast = TorchMultiAgentTracking(
+            'MATE-4v8-9-mobile.yaml', num_envs=2, device='cpu', seed=99, compute_target_obs=False
+        )
+        cam_full, tgt_full = env_full.reset()
+        cam_fast, tgt_fast = env_fast.reset()
+        self.assertTrue(torch.equal(cam_full, cam_fast))
+        self.assertGreater(tgt_full.shape[-1], 0)
+        self.assertEqual(tgt_fast.shape[-1], 0)
+
+        torch.manual_seed(101)
+        for _ in range(20):
+            cam_act = torch.empty(2, env_full.num_cameras, 4).uniform_(-10.0, 10.0)
+            tgt_act = torch.empty(2, env_full.num_targets, 2).uniform_(-5.0, 5.0)
+            (obs_a, _), (rew_a, _), done_a, info_a = env_full.step((cam_act, tgt_act))
+            (obs_b, tgt_b), (rew_b, _), done_b, info_b = env_fast.step((cam_act, tgt_act))
+            self.assertEqual(tgt_b.shape[-1], 0)
+            self.assertTrue(torch.equal(obs_a, obs_b))
+            self.assertTrue(torch.equal(rew_a, rew_b))
+            self.assertTrue(torch.equal(done_a, done_b))
+            self.assertTrue(torch.equal(info_a['agent_safety_cost'], info_b['agent_safety_cost']))
+            self.assertTrue(torch.equal(info_a['success_rate'], info_b['success_rate']))
+            self.assertTrue(torch.equal(info_a['mean_coverage_rate'], info_b['mean_coverage_rate']))
 
 
 if __name__ == '__main__':

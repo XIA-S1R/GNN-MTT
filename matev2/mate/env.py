@@ -26,6 +26,7 @@ StepResult = Tuple[
 ]
 
 ABNORMAL_DELIVERY_PENALTY = -10.0
+TASK_COMPLETION_BONUS = 3.0
 # Per-agent safety costs (never averaged across the team before the policy sees them).
 # Collisions no longer terminate the episode, so the *event* pulse has to be small
 # relative to the per-step task reward (~2 per step for 4 cameras); otherwise
@@ -79,6 +80,8 @@ class TorchMultiAgentTracking:
         boundary_overflow_cost: Optional[float] = None,
         boundary_clearance_weight: Optional[float] = None,
         boundary_safe_margin: Optional[float] = None,
+        task_completion_bonus: Optional[float] = None,
+        compute_target_obs: bool = True,
         **kwargs,
     ) -> None:
         self.config = config if isinstance(config, MateConfig) else load_config(config, **kwargs)
@@ -86,6 +89,7 @@ class TorchMultiAgentTracking:
         self.device = torch.device(device)
         self.dtype = dtype
         self.auto_reset = auto_reset
+        self.compute_target_obs = bool(compute_target_obs)
 
         # Safety-cost weights live on the environment, not in the YAML schema: they are
         # training-signal knobs, and they must be identical for the training env and every
@@ -119,6 +123,10 @@ class TorchMultiAgentTracking:
         self.boundary_safe_margin = _nonnegative(
             BOUNDARY_SAFE_MARGIN if boundary_safe_margin is None else boundary_safe_margin,
             'boundary_safe_margin',
+        )
+        self.task_completion_bonus = _nonnegative(
+            TASK_COMPLETION_BONUS if task_completion_bonus is None else task_completion_bonus,
+            'task_completion_bonus',
         )
 
         cfg = self.config
@@ -213,6 +221,7 @@ class TorchMultiAgentTracking:
         self.episode_step = zeros(batch, dt=torch.int64)
         # Paper metrics: success rate, coverage rate (time-averaged over an episode).
         self.success_rate = zeros(batch)
+        self.raw_success_rate = zeros(batch)
         self.coverage_rate_sum = zeros(batch)
         self.mean_coverage_rate = zeros(batch)
         # Diagnostic metrics (not reported in the paper).
@@ -247,6 +256,20 @@ class TorchMultiAgentTracking:
         self._camera_step_limits = torch.full(
             (batch, num_c), cfg.camera_step_size, device=self.device, dtype=self.dtype
         )
+        self._camera_eye = torch.eye(num_c, device=self.device, dtype=torch.bool)
+        self._target_eye = torch.eye(num_t, device=self.device, dtype=torch.bool)
+        self._camera_upper_triangle = (
+            torch.triu(torch.ones(num_c, num_c, device=self.device, dtype=torch.bool), diagonal=1)
+            if num_c > 1
+            else None
+        )
+        self._batch_inf = torch.full((batch,), float('inf'), device=self.device, dtype=self.dtype)
+        self._camera_pair_radii = torch.full(
+            (batch, num_c, num_c), 2.0 * float(cfg.camera_radius), device=self.device, dtype=self.dtype
+        )
+        self._empty_occluder_locations = torch.zeros(batch, 0, 2, device=self.device, dtype=self.dtype)
+        self._empty_occluder_radii = torch.zeros(batch, 0, device=self.device, dtype=self.dtype)
+        self._zero_scalar = torch.zeros(1, device=self.device, dtype=self.dtype)
 
         self._generator = torch.Generator(device=self.device)
         self.seed(seed)
@@ -268,8 +291,9 @@ class TorchMultiAgentTracking:
 
     def _choice_uniform(self, mask: torch.Tensor) -> torch.Tensor:
 
-        probs = mask.to(self.dtype) + (~mask.any(dim=-1, keepdim=True)).to(self.dtype)
-        return torch.multinomial(probs, 1, generator=self._generator).squeeze(-1)
+        effective_mask = mask | ~mask.any(dim=-1, keepdim=True)
+        scores = self._rand(*mask.shape).masked_fill(~effective_mask, -1.0)
+        return scores.argmax(dim=-1)
 
 
 
@@ -352,6 +376,7 @@ class TorchMultiAgentTracking:
             self.successful_task_count,
             self.episode_step,
             self.success_rate,
+            self.raw_success_rate,
             self.instant_coverage_rate,
             self.mean_coverage_rate,
             self.coverage_rate_sum,
@@ -456,6 +481,7 @@ class TorchMultiAgentTracking:
             'terminated': terminated,
             'truncated': truncated,
             'success_rate': self.success_rate.clone(),
+            'raw_success_rate': self.raw_success_rate.clone(),
             'mean_coverage_rate': self.mean_coverage_rate.clone(),
             'instant_coverage_rate': self.instant_coverage_rate.clone(),
             'tracking_progress': self.tracking_progress.clone(),
@@ -608,15 +634,19 @@ class TorchMultiAgentTracking:
         batch, cameras, _ = desired_steps.shape
         boundary = consts.TERRAIN_SIZE - self.config.camera_radius
         tolerance = 1e-6
-        infinity = torch.full((batch,), float('inf'), device=self.device, dtype=self.dtype)
+        infinity = (
+            self._batch_inf
+            if batch == self.num_envs
+            else torch.full((batch,), float('inf'), device=self.device, dtype=self.dtype)
+        )
         camera_radius = float(self.config.camera_radius)
-        pair_radius = 2.0 * camera_radius
-        upper_triangle = (
-            torch.triu(
-                torch.ones(cameras, cameras, device=self.device, dtype=torch.bool), diagonal=1
+        upper_triangle = self._camera_upper_triangle
+        pair_radii = (
+            self._camera_pair_radii
+            if batch == self.num_envs and cameras > 1
+            else torch.full(
+                (batch, cameras, cameras), 2.0 * camera_radius, device=self.device, dtype=self.dtype
             )
-            if cameras > 1
-            else None
         )
 
         pos = self.camera_location.clone()
@@ -632,9 +662,9 @@ class TorchMultiAgentTracking:
 
         # At most one agent is halted per round, so ``cameras`` rounds exhaust the events and
         # one extra round is available to finish the remaining travel.
-        for _ in range(cameras + 1):
+        for round_idx in range(cameras + 1):
             remaining = (1.0 - elapsed).clamp_min(0.0)
-            if bool((remaining <= tolerance).all()):
+            if round_idx > 0 and bool((remaining <= tolerance).all()):
                 break
             remaining_steps = vel * remaining[:, None, None]
             # An environment that has already spent its whole step cannot produce a new event.
@@ -664,9 +694,6 @@ class TorchMultiAgentTracking:
             if cameras > 1:
                 pair_start = pos.unsqueeze(2) - pos.unsqueeze(1)
                 pair_step = remaining_steps.unsqueeze(2) - remaining_steps.unsqueeze(1)
-                pair_radii = torch.full(
-                    (batch, cameras, cameras), pair_radius, device=self.device, dtype=self.dtype
-                )
                 pair_times = self._swept_circle_entry_time(pair_start, pair_step, pair_radii)
                 # Two halted agents cannot collide again, but a mover and a halted agent can:
                 # that secondary collision is exactly what has to be caught here.
@@ -771,7 +798,7 @@ class TorchMultiAgentTracking:
                     self.camera_location.unsqueeze(2) - self.camera_location.unsqueeze(1), dim=-1
                 ) - 2.0 * camera_radius
                 teammate_gap = teammate_gap.masked_fill(
-                    torch.eye(cameras, device=self.device, dtype=torch.bool), float('inf')
+                    self._camera_eye, float('inf')
                 ).amin(dim=-1)
             else:
                 teammate_gap = torch.full(
@@ -816,57 +843,53 @@ class TorchMultiAgentTracking:
         if self.num_obstacles > 0 and cfg.obstacle_transmittance < 1.0:
             occluder_locations, occluder_radii = self.obstacle_location, self.obstacle_radius
         else:
-            occluder_locations = torch.zeros(
-                self.num_envs, 0, 2, device=self.device, dtype=self.dtype
-            )
-            occluder_radii = torch.zeros(self.num_envs, 0, device=self.device, dtype=self.dtype)
+            occluder_locations = self._empty_occluder_locations
+            occluder_radii = self._empty_occluder_radii
 
         see_through = None
         if self.num_obstacles > 0 and cfg.obstacle_transmittance > 0.0:
-            see_through = (
+            target_see_through = (
                 self._rand(self.num_envs, self.num_cameras, self.num_targets)
                 < cfg.obstacle_transmittance
             )
+            cam_no_see = torch.zeros(
+                self.num_envs, self.num_cameras, self.num_cameras,
+                dtype=torch.bool, device=self.device,
+            )
+            see_through = torch.cat([target_see_through, cam_no_see], dim=-1)
 
-        self.camera_target_view_mask = camera_visibility(
+        combined_points = torch.cat([self.target_location, self.camera_location], dim=1)
+        combined_masks = camera_visibility(
             self.camera_location,
             self.camera_orientation,
             self.camera_viewing_angle,
             self.camera_sight_range,
-            self.target_location,
+            combined_points,
             occluder_locations,
             occluder_radii,
             cfg.camera_max_sight_range,
             see_through=see_through,
         )
-        camera_mask = camera_visibility(
-            self.camera_location,
-            self.camera_orientation,
-            self.camera_viewing_angle,
-            self.camera_sight_range,
-            self.camera_location,
-            occluder_locations,
-            occluder_radii,
-            cfg.camera_max_sight_range,
+        self.camera_target_view_mask = combined_masks[:, :, :self.num_targets]
+        self.camera_camera_view_mask = (
+            combined_masks[:, :, self.num_targets:] | self._camera_eye
         )
-        eye = torch.eye(self.num_cameras, dtype=torch.bool, device=self.device)
-        self.camera_camera_view_mask = camera_mask | eye
 
-        rel_tc = self.camera_location.unsqueeze(1) - self.target_location.unsqueeze(2)
-        self.target_camera_view_mask = (
-            torch.linalg.vector_norm(rel_tc, dim=-1) <= cfg.target_sight_range + cfg.camera_radius
-        )
-        if self.num_obstacles > 0:
-            rel_to = self.obstacle_location.unsqueeze(1) - self.target_location.unsqueeze(2)
-            self.target_obstacle_view_mask = (
-                torch.linalg.vector_norm(rel_to, dim=-1)
-                <= cfg.target_sight_range + self.obstacle_radius.unsqueeze(1)
+        if self.compute_target_obs:
+            rel_tc = self.camera_location.unsqueeze(1) - self.target_location.unsqueeze(2)
+            self.target_camera_view_mask = (
+                torch.linalg.vector_norm(rel_tc, dim=-1) <= cfg.target_sight_range + cfg.camera_radius
             )
-        rel_tt = self.target_location.unsqueeze(1) - self.target_location.unsqueeze(2)
-        eye_t = torch.eye(self.num_targets, dtype=torch.bool, device=self.device)
-        self.target_target_view_mask = (
-            torch.linalg.vector_norm(rel_tt, dim=-1) <= cfg.target_sight_range
-        ) | eye_t
+            if self.num_obstacles > 0:
+                rel_to = self.obstacle_location.unsqueeze(1) - self.target_location.unsqueeze(2)
+                self.target_obstacle_view_mask = (
+                    torch.linalg.vector_norm(rel_to, dim=-1)
+                    <= cfg.target_sight_range + self.obstacle_radius.unsqueeze(1)
+                )
+            rel_tt = self.target_location.unsqueeze(1) - self.target_location.unsqueeze(2)
+            self.target_target_view_mask = (
+                torch.linalg.vector_norm(rel_tt, dim=-1) <= cfg.target_sight_range
+            ) | self._target_eye
 
         self.tracked_bits = self.camera_target_view_mask.any(dim=1)
 
@@ -900,7 +923,7 @@ class TorchMultiAgentTracking:
         decay = torch.where(
             tracked_active_task,
             torch.exp(-TRACKING_DECAY_COEF * (num_covering - 1.0)),
-            torch.zeros(1, device=self.device, dtype=self.dtype),
+            self._zero_scalar,
         )
         camera_rewards = decay.sum(dim=-1)
 
@@ -922,7 +945,8 @@ class TorchMultiAgentTracking:
             threshold_reached, torch.zeros_like(self.current_tracked_steps), self.current_tracked_steps
         )
         self.successful_task_count += threshold_reached.sum(dim=-1).to(torch.int64)
-        return camera_rewards
+        completion_bonus = self.task_completion_bonus * threshold_reached.sum(dim=-1).to(self.dtype)
+        return camera_rewards + completion_bonus
 
 
     def _assign_goals(self, active: Optional[torch.Tensor]) -> torch.Tensor:
@@ -941,78 +965,93 @@ class TorchMultiAgentTracking:
             arrived_any = arrived_any & active.unsqueeze(-1)
         warehouse_index = arrived_warehouse.to(torch.int64).argmax(dim=-1)
 
-        arrived_targets = arrived_any.any(dim=0).nonzero(as_tuple=False).squeeze(-1).tolist()
-        if not arrived_targets:
+        goal_all = self.target_goals
+        deliver_all = arrived_any & (goal_all >= 0) & (goal_all == warehouse_index)
+        process_all = arrived_any & ((goal_all < 0) | deliver_all)
+
+        # Single sync checking whether any target is at a warehouse and which targets actually
+        # deliver/pick up cargo; targets merely exiting a warehouse skip the per-target loop.
+        flags = torch.cat([arrived_any.any().view(1), process_all.any(dim=0)]).tolist()
+        if not flags[0]:
             return punish
 
-        flat_remaining = self.remaining_cargoes.view(batch, -1)
-        for t in arrived_targets:
-            arrived = arrived_any[:, t]
-            warehouse = warehouse_index[:, t]
-            goal = self.target_goals[:, t]
+        process_targets = [t for t, has_process in enumerate(flags[1:]) if has_process]
+        if process_targets:
+            flat_remaining = self.remaining_cargoes.view(batch, -1)
+            for t in process_targets:
+                arrived = arrived_any[:, t]
+                warehouse = warehouse_index[:, t]
+                goal = goal_all[:, t]
+                deliver = deliver_all[:, t]
+                process = process_all[:, t]
 
-            deliver = arrived & (goal >= 0) & (goal == warehouse)
-            process = arrived & ((goal < 0) | deliver)
+                cargo_weight = self.target_goal_bits[:, t].gather(
+                    1, goal.clamp_min(0).unsqueeze(1)
+                ).squeeze(1)
+                punish += ABNORMAL_DELIVERY_PENALTY * (deliver & self.active_tracking_tasks[:, t]).to(self.dtype)
+                delivered = cargo_weight * deliver.to(torch.int64)
+                self.awaiting_cargo_counts.scatter_add_(
+                    1, goal.clamp_min(0).unsqueeze(1), -delivered.unsqueeze(1)
+                )
 
-            cargo_weight = self.target_goal_bits[:, t].gather(
-                1, goal.clamp_min(0).unsqueeze(1)
-            ).squeeze(1)
-            punish += ABNORMAL_DELIVERY_PENALTY * (deliver & self.active_tracking_tasks[:, t]).to(self.dtype)
-            delivered = cargo_weight * deliver.to(torch.int64)
-            self.awaiting_cargo_counts.scatter_add_(
-                1, goal.clamp_min(0).unsqueeze(1), -delivered.unsqueeze(1)
-            )
+                keep = ~process
+                # A transport that ends before the task reaches Psi_m closes the attempt with
+                # only the steps it really had; charge that to the denominator as well.
+                self.attempt_budget_steps += torch.where(
+                    process,
+                    self.task_elapsed_steps[:, t].clamp_max(self.checking_step_threshold),
+                    torch.zeros_like(self.task_elapsed_steps[:, t]),
+                )
+                self.task_elapsed_steps[:, t] *= keep.to(torch.int64)
+                self.freights[:, t] *= keep.to(torch.int64)
+                self.consecutive_tracked_steps[:, t] *= keep.to(torch.int64)
+                self.target_goal_bits[:, t] *= keep.to(torch.int64).unsqueeze(-1)
+                self.target_goals[:, t] = torch.where(
+                    process, torch.full_like(goal, -1), self.target_goals[:, t]
+                )
+                self.total_tracked_steps[:, t] += self.current_tracked_steps[:, t] * process.to(
+                    torch.int64
+                )
+                self.current_tracked_steps[:, t] *= keep.to(torch.int64)
 
-            keep = ~process
-            # A transport that ends before the task reaches Psi_m closes the attempt with
-            # only the steps it really had; charge that to the denominator as well.
-            self.attempt_budget_steps += torch.where(
-                process,
-                self.task_elapsed_steps[:, t].clamp_max(self.checking_step_threshold),
-                torch.zeros_like(self.task_elapsed_steps[:, t]),
-            )
-            self.task_elapsed_steps[:, t] *= keep.to(torch.int64)
-            self.freights[:, t] *= keep.to(torch.int64)
-            self.consecutive_tracked_steps[:, t] *= keep.to(torch.int64)
-            self.target_goal_bits[:, t] *= keep.to(torch.int64).unsqueeze(-1)
-            self.target_goals[:, t] = torch.where(
-                process, torch.full_like(goal, -1), self.target_goals[:, t]
-            )
-            self.total_tracked_steps[:, t] += self.current_tracked_steps[:, t] * process.to(
-                torch.int64
-            )
-            self.current_tracked_steps[:, t] *= keep.to(torch.int64)
+                conversion = process & (self._rand(batch) < self.abnormal_probability)
+                self.active_tracking_tasks[:, t] |= conversion
+                self.total_task_attempts += conversion.to(torch.int64)
 
-            conversion = process & (self._rand(batch) < self.abnormal_probability)
-            self.active_tracking_tasks[:, t] |= conversion
-            self.total_task_attempts += conversion.to(torch.int64)
+                sender_rows = self.remaining_cargoes[self._batch_index, warehouse]
+                available = sender_rows > 0
+                new_goal_valid = process & available.any(dim=-1)
+                new_goal = self._choice_uniform(available)
+                remaining_at = sender_rows.gather(1, new_goal.unsqueeze(1)).squeeze(1)
+                weight = torch.minimum(self.target_capacity[:, t], remaining_at)
+                weight = torch.where(new_goal_valid, weight, torch.zeros_like(weight))
 
-            sender_rows = self.remaining_cargoes[self._batch_index, warehouse]
-            available = sender_rows > 0
-            new_goal_valid = process & available.any(dim=-1)
-            new_goal = self._choice_uniform(available)
-            remaining_at = sender_rows.gather(1, new_goal.unsqueeze(1)).squeeze(1)
-            weight = torch.minimum(self.target_capacity[:, t], remaining_at)
-            weight = torch.where(new_goal_valid, weight, torch.zeros_like(weight))
+                flat_index = (warehouse * num_w + new_goal).unsqueeze(1)
+                flat_remaining.scatter_add_(1, flat_index, -weight.unsqueeze(1))
+                current_bits = self.target_goal_bits[:, t].gather(1, new_goal.unsqueeze(1)).squeeze(1)
+                self.target_goal_bits[:, t].scatter_(
+                    1,
+                    new_goal.unsqueeze(1),
+                    torch.where(new_goal_valid, weight, current_bits).unsqueeze(1),
+                )
+                self.freights[:, t] = torch.where(
+                    new_goal_valid, weight * int(self.freight_scale), self.freights[:, t]
+                )
+                self.target_goals[:, t] = torch.where(new_goal_valid, new_goal, self.target_goals[:, t])
 
-            flat_index = (warehouse * num_w + new_goal).unsqueeze(1)
-            flat_remaining.scatter_add_(1, flat_index, -weight.unsqueeze(1))
-            current_bits = self.target_goal_bits[:, t].gather(1, new_goal.unsqueeze(1)).squeeze(1)
-            self.target_goal_bits[:, t].scatter_(
-                1,
-                new_goal.unsqueeze(1),
-                torch.where(new_goal_valid, weight, current_bits).unsqueeze(1),
-            )
-            self.freights[:, t] = torch.where(
-                new_goal_valid, weight * int(self.freight_scale), self.freights[:, t]
-            )
-            self.target_goals[:, t] = torch.where(new_goal_valid, new_goal, self.target_goals[:, t])
+                sender_nonempty = self.remaining_cargoes.sum(dim=-1) > 0
+                row_arrived = arrived_warehouse[:, t] & arrived[:, None]
+                self.target_empty_bits[:, t] = torch.where(
+                    row_arrived, ~sender_nonempty, self.target_empty_bits[:, t]
+                )
 
-            sender_nonempty = (self.remaining_cargoes.sum(dim=-1) > 0)
-            row_arrived = arrived_warehouse[:, t] & arrived[:, None]
-            self.target_empty_bits[:, t] = torch.where(
-                row_arrived, ~sender_nonempty, self.target_empty_bits[:, t]
-            )
+        # Update empty-warehouse beliefs for arrived targets that did not trigger process (e.g.
+        # targets leaving their pickup warehouse still inside WAREHOUSE_RADIUS).
+        sender_nonempty = self.remaining_cargoes.sum(dim=-1) > 0
+        non_process_arrived = arrived_warehouse & (arrived_any & ~process_all).unsqueeze(-1)
+        self.target_empty_bits = torch.where(
+            non_process_arrived, (~sender_nonempty).unsqueeze(1), self.target_empty_bits
+        )
 
         return punish
 
@@ -1037,16 +1076,6 @@ class TorchMultiAgentTracking:
             dim=-1,
         )
         target_public = self._target_states_public(sel)
-        target_private = torch.cat(
-            [
-                target_public,
-                sel(self.target_step_size).unsqueeze(-1),
-                sel(self.target_capacity).to(dtype).unsqueeze(-1),
-                sel(self.target_goal_bits).to(dtype),
-                sel(self.target_empty_bits).to(dtype),
-            ],
-            dim=-1,
-        )
 
         ones = torch.ones(batch, 1, 1, device=self.device, dtype=dtype)
         camera_flagged = torch.cat(
@@ -1072,38 +1101,65 @@ class TorchMultiAgentTracking:
             ],
             dim=-1,
         )
-        target_obs = torch.cat(
-            [
-                self._preserved(batch, self.num_targets, self._target_index),
-                target_private,
-                (
-                    camera_flagged.unsqueeze(1)
-                    * sel(self.target_camera_view_mask).unsqueeze(-1).to(dtype)
-                ).flatten(2),
-                (
-                    self._obstacle_flagged(sel, batch).unsqueeze(1)
-                    * sel(self.target_obstacle_view_mask).unsqueeze(-1).to(dtype)
-                ).flatten(2),
-                (
-                    target_flagged.unsqueeze(1)
-                    * sel(self.target_target_view_mask).unsqueeze(-1).to(dtype)
-                ).flatten(2),
-            ],
-            dim=-1,
-        )
+        if self.compute_target_obs:
+            target_private = torch.cat(
+                [
+                    target_public,
+                    sel(self.target_step_size).unsqueeze(-1),
+                    sel(self.target_capacity).to(dtype).unsqueeze(-1),
+                    sel(self.target_goal_bits).to(dtype),
+                    sel(self.target_empty_bits).to(dtype),
+                ],
+                dim=-1,
+            )
+            target_obs = torch.cat(
+                [
+                    self._preserved(batch, self.num_targets, self._target_index),
+                    target_private,
+                    (
+                        camera_flagged.unsqueeze(1)
+                        * sel(self.target_camera_view_mask).unsqueeze(-1).to(dtype)
+                    ).flatten(2),
+                    (
+                        self._obstacle_flagged(sel, batch).unsqueeze(1)
+                        * sel(self.target_obstacle_view_mask).unsqueeze(-1).to(dtype)
+                    ).flatten(2),
+                    (
+                        target_flagged.unsqueeze(1)
+                        * sel(self.target_target_view_mask).unsqueeze(-1).to(dtype)
+                    ).flatten(2),
+                ],
+                dim=-1,
+            )
+        else:
+            target_obs = camera_obs.new_empty((batch, self.num_targets, 0))
 
-        attempts = sel(self.total_task_attempts)
+        raw_attempts = sel(self.total_task_attempts)
+        # In-flight attempts younger than Psi_m at episode truncation physically cannot reach
+        # Psi_m tracked steps yet, so including them in the denominator caps an oracle at <1.
+        ineligible_inflight = (
+            sel(self.active_tracking_tasks)
+            & (sel(self.task_elapsed_steps) < self.checking_step_threshold)
+        ).sum(dim=-1)
+        eligible_attempts = (raw_attempts - ineligible_inflight).clamp_min(0)
+        episode_raw_success_rate = torch.where(
+            raw_attempts > 0,
+            sel(self.successful_task_count).to(dtype) / raw_attempts.to(dtype).clamp_min(1.0),
+            torch.zeros_like(sel(self.raw_success_rate)),
+        )
         episode_success_rate = torch.where(
-            attempts > 0,
-            sel(self.successful_task_count).to(dtype) / attempts.to(dtype).clamp_min(1.0),
-            sel(self.success_rate),
+            eligible_attempts > 0,
+            sel(self.successful_task_count).to(dtype) / eligible_attempts.to(dtype).clamp_min(1.0),
+            torch.zeros_like(sel(self.success_rate)),
         )
         episode_coverage_rate = sel(self.tracked_bits).sum(dim=-1).to(dtype) / self.num_targets
         if rows is None:
             self.success_rate = episode_success_rate
+            self.raw_success_rate = episode_raw_success_rate
             self.instant_coverage_rate = episode_coverage_rate
         else:
             self.success_rate[rows] = episode_success_rate
+            self.raw_success_rate[rows] = episode_raw_success_rate
             self.instant_coverage_rate[rows] = episode_coverage_rate
 
         return camera_obs, target_obs

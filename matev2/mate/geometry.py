@@ -115,13 +115,12 @@ def camera_visibility(
     return visible & unoccluded
 
 
-def obstruct_steps(
+def _obstruct_steps_sequential(
     origins: torch.Tensor,
     steps: torch.Tensor,
     circle_centers: torch.Tensor,
     circle_radii: torch.Tensor,
 ) -> torch.Tensor:
-
     for k in range(circle_centers.shape[1]):
         center = circle_centers[:, k, :].unsqueeze(1)
         radius = circle_radii[:, k].unsqueeze(1)
@@ -156,3 +155,63 @@ def obstruct_steps(
             apply.unsqueeze(-1), adjusted, torch.where(inside.unsqueeze(-1), -steps, steps)
         )
     return steps
+
+
+def obstruct_steps(
+    origins: torch.Tensor,
+    steps: torch.Tensor,
+    circle_centers: torch.Tensor,
+    circle_radii: torch.Tensor,
+) -> torch.Tensor:
+    if circle_centers.shape[1] == 0:
+        return steps
+
+    rel = circle_centers.unsqueeze(1) - origins.unsqueeze(2)
+    center_dist = torch.linalg.vector_norm(rel, dim=-1)
+    norm = torch.linalg.vector_norm(steps, dim=-1, keepdim=True)
+    radius = circle_radii.unsqueeze(1)
+
+    inside = center_dist < radius
+    inner = (rel * steps.unsqueeze(2)).sum(dim=-1)
+    cos = (inner / (center_dist * norm).clamp_min(_EPS)).clamp(max=1.0)
+    perp = center_dist * (1.0 - cos.square()).clamp_min(0.0).sqrt()
+    half_chord = (radius.square() - perp.square()).clamp_min(0.0).sqrt()
+    new_norm = (center_dist * cos - half_chord).clamp_min(0.0)
+
+    apply = (
+        ~inside
+        & (norm > 0.0)
+        & (inner >= 0.0)
+        & (center_dist < norm + radius)
+        & (radius > perp)
+        & (new_norm < norm)
+    )
+    active = inside | apply
+    hit_count = active.sum(dim=-1)
+    if bool((hit_count > 1).any()):
+        return _obstruct_steps_sequential(origins, steps, circle_centers, circle_radii)
+
+    batch, num_points, _ = origins.shape
+    first_idx = active.to(torch.int64).argmax(dim=-1)
+    b_idx = torch.arange(batch, device=origins.device).unsqueeze(1)
+    p_idx = torch.arange(num_points, device=origins.device).unsqueeze(0)
+
+    w_inside = inside[b_idx, p_idx, first_idx]
+    w_apply = apply[b_idx, p_idx, first_idx]
+    w_center = circle_centers[b_idx, first_idx]
+    w_radius = circle_radii[b_idx, first_idx]
+    w_new_norm = new_norm[b_idx, p_idx, first_idx]
+    w_half_chord = half_chord[b_idx, p_idx, first_idx]
+
+    norm_s = norm.squeeze(-1)
+    truncated = steps * (w_new_norm / norm_s.clamp_min(_EPS)).unsqueeze(-1)
+    radius_vec = origins + truncated - w_center
+    tangential = radius_vec * (
+        (norm_s - w_new_norm) * w_half_chord / w_radius.clamp_min(_EPS).square()
+    ).unsqueeze(-1)
+    adjusted = steps + tangential
+    return torch.where(
+        w_apply.unsqueeze(-1),
+        adjusted,
+        torch.where(w_inside.unsqueeze(-1), -steps, steps),
+    )
