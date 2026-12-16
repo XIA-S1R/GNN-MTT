@@ -52,6 +52,9 @@ for abl in "${ABLATIONS[@]}"; do
     --target-kl 0.06 \
     --cost-advantage-weight 3.0 \
     --boundary-overflow-cost 0.4 \
+    --collision-stick-cost 0.30 \
+    --clearance-safe-margin 80.0 \
+    --clearance-cost-weight 0.20 \
     --graph-mode learned \
     --entropy-coef-start 0.01 \
     --entropy-coef-end 0.001 \

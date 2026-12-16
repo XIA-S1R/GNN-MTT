@@ -13,6 +13,8 @@
 4. **安全与奖励超参（v3 统一基准）**：
    - `--task-completion-bonus 3.0`（完成 `Psi_m=40` 步脉冲奖励）
    - `--boundary-overflow-cost 0.4`（配合内置 `boundary_clearance_weight=0.15, boundary_safe_margin=60`）
+   - `--collision-stick-cost 0.30`（持续贴障 0.30 + 0.20 = 0.50/步，与顶墙 0.55/步 拉平）
+   - `--clearance-safe-margin 80.0`（障碍预警区 40 → 80，约 4 步平滑绕障）与 `--clearance-cost-weight 0.20`（近障斥力 0.15 → 0.20）
    - `--cost-advantage-weight 3.0`
    - `--scheduler-lr 2e-4 --scheduler-weight-decay 1e-4`
    - `--num-minibatches 2 --target-kl 0.06`（epoch 末按 epoch 均值检查，对标 CleanRL，确保每次至少完整遍历全部 16 个环境）

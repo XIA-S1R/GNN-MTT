@@ -44,6 +44,9 @@ for mode in "${MODES[@]}"; do
       --target-kl 0.06 \
       --cost-advantage-weight 3.0 \
       --boundary-overflow-cost 0.4 \
+      --collision-stick-cost 0.30 \
+      --clearance-safe-margin 80.0 \
+      --clearance-cost-weight 0.20 \
       --task-completion-bonus 3.0 \
       --freeze-graph-iterations "$freeze_iters" \
       --graph-mode "$mode" \

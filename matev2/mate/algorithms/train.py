@@ -64,17 +64,20 @@ def evaluate_policy(
     episode_lengths = torch.zeros(num_envs, device=device, dtype=torch.int64)
     # Contacts no longer terminate an episode, so they are accumulated per episode instead of
     # being read off the terminal step.
-    episode_contact = torch.zeros(num_envs, device=device, dtype=torch.bool)
-    episode_obstacle = torch.zeros(num_envs, device=device, dtype=torch.bool)
+    # Only inter-agent contacts keep an episode-level flag: they are rare enough for
+    # "touched at least once" to stay informative, unlike the obstacle / boundary flags
+    # which saturate at 1.0 for any non-trivial policy and were removed.
     episode_inter_uav = torch.zeros(num_envs, device=device, dtype=torch.bool)
-    episode_boundary = torch.zeros(num_envs, device=device, dtype=torch.bool)
     episode_contact_steps = torch.zeros(num_envs, device=device, dtype=torch.int64)
-    # Per-agent obstacle touches summed over the episode. The episode-level flag below is
-    # "any agent touched once", which saturates at 1.0 for any non-trivial policy and hides
-    # progress on obstacle avoidance; this counts (agent, step) pairs instead.
+    # Per-agent obstacle touches summed over the episode. The episode-level flag is
+    # "any agent touched once", which hides progress on obstacle avoidance; this counts
+    # (agent, step) pairs instead.
     episode_obstacle_agent_steps = torch.zeros(
         num_envs, device=device, dtype=torch.int64
     )
+    # Rising-edge obstacle contacts per agent: separates "leaned on one obstacle for 300
+    # steps" from "bounced into 20 different obstacles".
+    episode_obstacle_agent_hits = torch.zeros(num_envs, device=device, dtype=torch.int64)
     records: List[Dict[str, float]] = []
     graph_density_sum = torch.zeros((), device=device, dtype=torch.float64)
     expected_density_sum = torch.zeros((), device=device, dtype=torch.float64)
@@ -109,12 +112,10 @@ def evaluate_policy(
             episode_clearance_costs += info['agent_clearance_cost'].mean(dim=-1)
             episode_boundary_costs += info['agent_boundary_cost'].mean(dim=-1)
             episode_lengths += 1
-            episode_contact |= info['collision']
             episode_contact_steps += info['collision'].to(torch.int64)
-            episode_obstacle |= info['collision_obstacle']
             episode_obstacle_agent_steps += info['agent_collision_obstacle'].to(torch.int64).sum(dim=-1)
+            episode_obstacle_agent_hits += info['agent_obstacle_hit'].to(torch.int64).sum(dim=-1)
             episode_inter_uav |= info['collision_inter_uav']
-            episode_boundary |= info['boundary_crossing']
             graph_density_sum += output.graph_density.mean().to(torch.float64)
             expected_density_sum += output.edge_prob_mean.mean().to(torch.float64)
             graph_density_steps += 1
@@ -129,19 +130,15 @@ def evaluate_policy(
                             'hit_cost': float(episode_hit_costs[row]),
                             'clearance_cost': float(episode_clearance_costs[row]),
                             'boundary_cost': float(episode_boundary_costs[row]),
-                            'length': float(episode_lengths[row]),
-                            'collision': float(episode_contact[row]),
-                            'collision_obstacle': float(episode_obstacle[row]),
                             'collision_inter_uav': float(episode_inter_uav[row]),
-                            'boundary_crossing': float(episode_boundary[row]),
                             'contact_steps': float(episode_contact_steps[row]),
                             'agent_obstacle_step_rate': float(
                                 episode_obstacle_agent_steps[row]
                             )
                             / max(float(episode_lengths[row]) * env.num_cameras, 1.0),
-                            'terminated': float(info['terminated'][row]),
+                            'agent_obstacle_hits': float(episode_obstacle_agent_hits[row])
+                            / float(env.num_cameras),
                             'mean_coverage_rate': float(info['mean_coverage_rate'][row]),
-                            'instant_coverage_rate': float(info['instant_coverage_rate'][row]),
                             'success_rate': float(info['success_rate'][row]),
                             'raw_success_rate': float(
                                 info.get('raw_success_rate', info['success_rate'])[row]
@@ -156,12 +153,10 @@ def evaluate_policy(
                     episode_clearance_costs[row] = 0.0
                     episode_boundary_costs[row] = 0.0
                     episode_lengths[row] = 0
-                    episode_contact[row] = False
-                    episode_obstacle[row] = False
                     episode_inter_uav[row] = False
-                    episode_boundary[row] = False
                     episode_contact_steps[row] = 0
                     episode_obstacle_agent_steps[row] = 0
+                    episode_obstacle_agent_hits[row] = 0
                     if len(records) >= episodes:
                         break
 
@@ -192,16 +187,11 @@ def evaluate_policy(
         'eval_mean_hit_cost': mean('hit_cost'),
         'eval_mean_clearance_cost': mean('clearance_cost'),
         'eval_mean_boundary_cost': mean('boundary_cost'),
-        'eval_mean_length': mean('length'),
-        'eval_collision_rate': mean('collision'),
-        'eval_obstacle_collision_rate': mean('collision_obstacle'),
         'eval_agent_obstacle_step_rate': mean('agent_obstacle_step_rate'),
+        'eval_agent_obstacle_hits': mean('agent_obstacle_hits'),
         'eval_inter_uav_collision_rate': mean('collision_inter_uav'),
-        'eval_boundary_crossing_rate': mean('boundary_crossing'),
         'eval_contact_steps': mean('contact_steps'),
-        'eval_termination_rate': mean('terminated'),
         'eval_mean_coverage_rate': mean('mean_coverage_rate'),
-        'eval_instant_coverage_rate': mean('instant_coverage_rate'),
         'eval_success_rate': mean('success_rate'),
         'eval_raw_success_rate': mean('raw_success_rate'),
         'eval_tracking_progress': mean('tracking_progress'),

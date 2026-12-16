@@ -216,6 +216,9 @@ class TorchMultiAgentTracking:
         # from the cheaper "still leaning on the obstacle" cost, and is cleared on reset so a
         # fresh episode cannot inherit the previous one's contact.
         self.prev_agent_collision = zeros(batch, num_c, dt=torch.bool)
+        # Obstacle-only rising edge, so the evaluator can count *new* obstacle hits per agent
+        # separately from teammate contacts.
+        self.prev_agent_obstacle_collision = zeros(batch, num_c, dt=torch.bool)
 
 
         self.episode_step = zeros(batch, dt=torch.int64)
@@ -383,6 +386,7 @@ class TorchMultiAgentTracking:
             self.tracking_progress,
             self.target_empty_bits,
             self.prev_agent_collision,
+            self.prev_agent_obstacle_collision,
         ):
             buffer[rows] = torch.zeros_like(buffer[rows])
         self.target_goals[rows] = -1
@@ -477,6 +481,7 @@ class TorchMultiAgentTracking:
             'agent_collision': collision_info['agent_collision'],
             'agent_collision_obstacle': collision_info['agent_collision_obstacle'],
             'agent_collision_inter_uav': collision_info['agent_collision_inter_uav'],
+            'agent_obstacle_hit': safety['agent_obstacle_hit'],
             'agent_boundary_crossing': collision_info['agent_boundary_crossing'],
             'terminated': terminated,
             'truncated': truncated,
@@ -773,13 +778,18 @@ class TorchMultiAgentTracking:
         """
 
         agent_collision = collision_info['agent_collision']
+        # Legacy callers (and unit tests) may supply only the combined contact mask; fall
+        # back to it when the obstacle-only attribution is absent.
+        agent_obstacle = collision_info.get('agent_collision_obstacle', agent_collision)
         is_new_hit = agent_collision & ~self.prev_agent_collision
         is_stick = agent_collision & self.prev_agent_collision
+        is_new_obstacle_hit = agent_obstacle & ~self.prev_agent_obstacle_collision
         hit_cost = (
             self.collision_hit_cost * is_new_hit.to(self.dtype)
             + self.collision_stick_cost * is_stick.to(self.dtype)
         )
         self.prev_agent_collision = agent_collision.clone()
+        self.prev_agent_obstacle_collision = agent_obstacle.clone()
 
         batch, cameras = agent_collision.shape
         if self.clearance_cost_weight > 0.0 and self.clearance_safe_margin > 0.0:
@@ -835,6 +845,7 @@ class TorchMultiAgentTracking:
             'agent_hit_cost': hit_cost,
             'agent_clearance_cost': clearance_cost,
             'agent_boundary_cost': boundary_cost,
+            'agent_obstacle_hit': is_new_obstacle_hit,
         }
 
     def _compute_view_masks(self) -> None:
