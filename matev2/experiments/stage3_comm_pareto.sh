@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage 3: Communication Budget Pareto Sweep (rho in {0.70, 0.50, 0.30, 0.15})
+# Stage 3: Dual-Constraint CMDP Communication Budget Pareto Sweep
 # Usage (ONLY after user approval):
-#   BUDGETS="0.70 0.50 0.30 0.15" SEED=0 bash experiments/stage3_comm_pareto.sh
+#   BUDGETS="0.50 0.30 0.15" SEED=0 bash experiments/stage3_comm_pareto.sh
 
 cd /home/sim/matev2
 PYTHON_BIN="${PYTHON_BIN:-/home/sim/venvs/mate_swanlab_20261201/bin/python}"
 ITERS="${ITERS:-800}"
 SEED="${SEED:-0}"
-BUDGETS=(${BUDGETS:-0.70 0.50 0.30 0.15})
+BUDGETS=(${BUDGETS:-0.50 0.30 0.15})
 
 for rho in "${BUDGETS[@]}"; do
   rho_tag="${rho//./p}"
-  RUN_NAME="v3-stage3-budget-${rho_tag}-${ITERS}iter-seed${SEED}"
+  RUN_NAME="v4-stage3-budget-${rho_tag}-${ITERS}iter-seed${SEED}"
   OUTPUT_DIR="runs/${RUN_NAME}"
   if [[ -f "${OUTPUT_DIR}/checkpoint_latest.pt" ]]; then
     echo "SKIP existing ${OUTPUT_DIR}"
@@ -28,6 +28,7 @@ for rho in "${BUDGETS[@]}"; do
     --iterations "$ITERS" \
     --device cuda \
     --seed "$SEED" \
+    --encoder-type entity \
     --learning-rate 2e-3 \
     --lr-end 4e-4 \
     --lr-decay-iterations "$ITERS" \
@@ -37,11 +38,21 @@ for rho in "${BUDGETS[@]}"; do
     --ppo-epochs 5 \
     --num-minibatches 2 \
     --target-kl 0.06 \
-    --cost-advantage-weight 3.0 \
+    --safety-budget 0.05 \
+    --safety-pid-kp 2.0 \
+    --safety-pid-ki 0.2 \
+    --safety-pid-kd 2.0 \
+    --safety-pid-ema 0.8 \
+    --safety-lambda-init 1.0 \
+    --safety-lambda-max 8.0 \
+    --safety-warmup-iterations 30 \
+    --soft-cost-weight 1.0 \
+    --collision-stick-cost 0.25 \
+    --clearance-cost-weight 0.10 \
+    --clearance-cost-weight-end 0.02 \
+    --clearance-decay-iterations 600 \
+    --clearance-safe-margin 50.0 \
     --boundary-overflow-cost 0.4 \
-    --collision-stick-cost 0.30 \
-    --clearance-safe-margin 80.0 \
-    --clearance-cost-weight 0.20 \
     --task-completion-bonus 3.0 \
     --freeze-graph-iterations 30 \
     --graph-mode learned \
@@ -51,7 +62,7 @@ for rho in "${BUDGETS[@]}"; do
     --comm-lambda-max 5.0 \
     --entropy-coef-start 0.01 \
     --entropy-coef-end 0.001 \
-    --entropy-decay-iterations 200 \
+    --entropy-decay-iterations 400 \
     --eval-every 10 \
     --eval-episodes 16 \
     --eval-envs 16 \

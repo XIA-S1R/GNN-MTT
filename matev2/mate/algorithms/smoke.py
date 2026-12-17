@@ -19,7 +19,11 @@ def run_smoke(
         'MATE-4v8-9.yaml', num_envs=num_envs, device=device, seed=seed
     )
     policy = CommunicationPolicy(
-        env.observation_dim, hidden_dim=128, gat_dim=256, action_dim=25
+        env.observation_dim,
+        hidden_dim=128,
+        gat_dim=256,
+        action_dim=25,
+        entity_layout=(env.num_cameras, env.env.num_targets, env.env.num_obstacles),
     ).to(env.device)
     trainer = PPOTrainer(policy, env)
     stats = trainer.train_iteration(steps)

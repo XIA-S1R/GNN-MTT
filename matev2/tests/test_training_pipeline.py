@@ -14,7 +14,7 @@ from mate.algorithms.model import (
     MaskedSelfAttention,
     PolicyOutput,
 )
-from mate.algorithms.ppo import PPOTrainer, RolloutBuffer, ValueNorm
+from mate.algorithms.ppo import PIDLagrangian, PPOTrainer, RolloutBuffer, ValueNorm
 from mate.config import load_config
 from mate.multicamera import TorchMultiCamera
 
@@ -839,6 +839,150 @@ class SplitHeadTests(unittest.TestCase):
         fallback = env._choice_uniform(empty_mask)
         freq_empty = torch.bincount(fallback, minlength=4).float() / 20_000.0
         self.assertTrue(torch.allclose(freq_empty, torch.full((4,), 0.25), atol=0.02))
+
+    def test_entity_centric_policy_zero_visible_no_nan_and_sequence_parity(self) -> None:
+        from mate import constants as consts
+
+        torch.manual_seed(42)
+        env = TorchMultiCamera('MATE-4v8-9-mobile.yaml', num_envs=2, device='cpu', seed=5)
+        env.reset()
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        policy = CommunicationPolicy(
+            env.observation_dim, hidden_dim=32, gat_dim=32, key_dim=16, entity_layout=layout
+        )
+
+        # 1) Zero visible targets/obstacles/teammates must stay finite in both fwd and bwd.
+        env.env.camera_target_view_mask.zero_()
+        env.env.camera_obstacle_view_mask.zero_()
+        env.env.camera_obstacle_observations.zero_()
+        env.env.camera_camera_view_mask.zero_()
+        cam_raw_empty, _ = env.env._observe(None)
+        obs_empty = env.observation_pipeline(cam_raw_empty)
+        policy.zero_grad(set_to_none=True)
+        out_empty = policy(obs_empty)
+        loss_empty = -(out_empty.log_prob.mean() + out_empty.entropy.mean())
+        loss_empty.backward()
+        self.assertTrue(torch.isfinite(out_empty.logits).all())
+        for name, param in policy.named_parameters():
+            if param.grad is not None:
+                self.assertTrue(torch.isfinite(param.grad).all(), f'Non-finite grad on {name}')
+
+        # 2) Permutation invariance across target and obstacle entity slots.
+        obs_full = env.reset()
+        env.env.camera_target_view_mask.fill_(True)
+        env.env.camera_obstacle_view_mask.fill_(True)
+        env.env._compute_camera_obstacle_observations()
+        cam_raw_vis, _ = env.env._observe(None)
+        obs_vis = env.observation_pipeline(cam_raw_vis)
+        idx = consts.camera_observation_indices(*layout)
+        obs_perm = obs_vis.clone()
+        t_stride = consts.TARGET_STATE_DIM_PUBLIC + 1
+        t_block = obs_vis[..., idx[2]:idx[3]].view(2, 4, layout[1], t_stride)
+        obs_perm[..., idx[2]:idx[3]] = t_block[:, :, torch.randperm(layout[1]), :].reshape(2, 4, -1)
+        o_stride = consts.OBSTACLE_STATE_DIM + 1
+        o_block = obs_vis[..., idx[3]:idx[4]].view(2, 4, layout[2], o_stride)
+        obs_perm[..., idx[3]:idx[4]] = o_block[:, :, torch.randperm(layout[2]), :].reshape(2, 4, -1)
+        with torch.no_grad():
+            enc_a = policy.observation_encoder(obs_vis)
+            enc_b = policy.observation_encoder(obs_perm)
+        self.assertTrue(torch.allclose(enc_a, enc_b, atol=1e-5, rtol=1e-5))
+
+        # 3) Step-by-step vs evaluate_actions_sequence parity with mid-rollout dones.
+        steps, batch, agents = 5, 2, 4
+        obs_seq = obs_vis.unsqueeze(0).expand(steps, -1, -1, -1).clone()
+        obs_seq = obs_seq + 0.05 * torch.randn_like(obs_seq)
+        actions = torch.randint(0, 25, (steps, batch, agents, 2))
+        initial_hidden = torch.randn(batch, agents, 32)
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[2, 1] = True
+        gumbel_noise = torch.randn(steps, batch, agents * (agents - 1), 2)
+
+        hidden = initial_hidden
+        previous_done = torch.zeros(batch, dtype=torch.bool)
+        step_outputs = []
+        for t in range(steps):
+            out_t = policy.evaluate_actions(
+                obs_seq[t], actions[t], hidden, reset_mask=previous_done, gumbel_noise=gumbel_noise[t]
+            )
+            step_outputs.append(out_t)
+            hidden = out_t.next_hidden
+            previous_done = dones[t]
+        ref_loss = (
+            torch.stack([o.log_prob_pan_zoom for o in step_outputs]).mean()
+            + torch.stack([o.log_prob_movement for o in step_outputs]).mean()
+        )
+        policy.zero_grad(set_to_none=True)
+        ref_loss.backward()
+        ref_grads = [p.grad.detach().clone() if p.grad is not None else None for p in policy.parameters()]
+
+        seq_out = policy.evaluate_actions_sequence(
+            obs_seq, actions, initial_hidden, dones=dones, gumbel_noise=gumbel_noise, need_expected_grad=False
+        )
+        self.assertTrue(
+            torch.allclose(seq_out.log_prob, torch.stack([o.log_prob for o in step_outputs]), atol=1e-5)
+        )
+        seq_loss = seq_out.log_prob_pan_zoom.mean() + seq_out.log_prob_movement.mean()
+        policy.zero_grad(set_to_none=True)
+        seq_loss.backward()
+        for p, g_ref in zip(policy.parameters(), ref_grads):
+            if g_ref is None:
+                continue
+            self.assertIsNotNone(p.grad)
+            self.assertTrue(torch.allclose(p.grad, g_ref, atol=1e-5, rtol=1e-5))
+
+    def test_pid_lagrangian_one_sided_derivative_anti_windup_and_warm_start(self) -> None:
+        pid = PIDLagrangian(
+            budget=0.10, kp=2.0, ki=0.5, kd=3.0, ema_alpha=0.5,
+            init_lambda=1.0, lambda_min=0.0, lambda_max=4.0, warmup_iterations=1,
+        )
+        self.assertEqual(pid.value, 1.0)
+        # Warmup step holds init_lambda.
+        self.assertEqual(pid.update(0.30), 1.0)
+        # Violation worsens (0.30 -> 0.50 => ema=0.40, delta=+0.30, d_ema=+0.10 > 0): P + I + D active.
+        val_worse = pid.update(0.50)
+        self.assertGreater(val_worse, 1.0 + 0.5 * 0.30 + 2.0 * 0.30)
+        # Violation improves (0.50 -> 0.20 => ema=0.30, d_ema=-0.10): one-sided D=0.
+        val_improve = pid.update(0.20)
+        expected_i = 1.0 + 0.5 * 0.30 + 0.5 * 0.20
+        expected_v = expected_i + 2.0 * 0.20
+        self.assertAlmostEqual(val_improve, expected_v, places=6)
+        # Anti-windup integral stays clamped at lambda_max=4.0; below budget releases smoothly.
+        for _ in range(30):
+            pid.update(1.0)
+        self.assertLessEqual(pid.integral, 4.0)
+        self.assertAlmostEqual(pid.integral, 4.0, places=6)
+        # With ema_alpha=0.5, a few zero-cost rollouts bring ema_cost below budget=0.10 and release integral.
+        for _ in range(5):
+            pid.update(0.0)
+        self.assertLess(pid.integral, 4.0)
+
+        restored = PIDLagrangian(budget=0.5)
+        restored.load_state_dict(pid.state_dict())
+        self.assertAlmostEqual(restored.value, pid.value, places=9)
+        self.assertAlmostEqual(restored.integral, pid.integral, places=9)
+
+    def test_strict_cost_decomposition_and_pid_trainer_update(self) -> None:
+        config = load_config('MATE-4v8-9-mobile.yaml', max_episode_steps=4)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=9)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        policy = CommunicationPolicy(
+            env.observation_dim, hidden_dim=16, gat_dim=16, action_dim=25, entity_layout=layout
+        )
+        trainer = PPOTrainer(
+            policy, env, ppo_epochs=2, num_minibatches=2,
+            safety_budget=0.05, safety_lambda_init=1.5, soft_cost_weight=0.5,
+        )
+        rollout = trainer.collect_rollout(steps=4)
+        self.assertTrue(
+            torch.allclose(rollout.hard_costs + rollout.soft_costs, rollout.safety_costs, atol=1e-6)
+        )
+        stats = trainer.update(rollout)
+        self.assertIn('safety_lambda', stats)
+        self.assertIn('safety_budget', stats)
+        self.assertIn('mean_hard_cost', stats)
+        self.assertIn('mean_soft_cost', stats)
+        self.assertIn('agent_obstacle_step_rate', stats)
+        self.assertAlmostEqual(stats['safety_budget'], 0.05, places=6)
 
 
 if __name__ == '__main__':

@@ -47,8 +47,8 @@ TARGET_RADIUS = 0.0
 PRESERVED_DIM = 3 + 1 + 2 * NUM_WAREHOUSES + 1
 CAMERA_STATE_DIM_PUBLIC = 6
 CAMERA_STATE_DIM_PRIVATE = 10
-TARGET_STATE_DIM_PUBLIC = 5
-TARGET_STATE_DIM_PRIVATE = 7 + 2 * NUM_WAREHOUSES
+TARGET_STATE_DIM_PUBLIC = 6
+TARGET_STATE_DIM_PRIVATE = TARGET_STATE_DIM_PUBLIC + 2 + 2 * NUM_WAREHOUSES
 OBSTACLE_STATE_DIM = 3
 CAMERA_ACTION_DIM = 4
 TARGET_ACTION_DIM = 2
@@ -152,8 +152,8 @@ def _camera_private_bounds() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
 
 
 def _target_public_bounds() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-    low = (-TERRAIN_WIDTH, -TERRAIN_WIDTH, 0.0, -1.0, -1.0)
-    high = (TERRAIN_WIDTH, TERRAIN_WIDTH, TERRAIN_WIDTH, 1.0, 1.0)
+    low = (-TERRAIN_WIDTH, -TERRAIN_WIDTH, 0.0, -1.0, -1.0, 0.0)
+    high = (TERRAIN_WIDTH, TERRAIN_WIDTH, TERRAIN_WIDTH, 1.0, 1.0, 1.0)
     return low, high
 
 

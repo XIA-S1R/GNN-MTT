@@ -475,6 +475,8 @@ class TorchMultiAgentTracking:
             ),
             # Per-agent attribution of the same signals, shapes (batch, cameras).
             'agent_safety_cost': agent_safety_cost,
+            'agent_hard_cost': safety['agent_hard_cost'],
+            'agent_soft_cost': safety['agent_soft_cost'],
             'agent_hit_cost': safety['agent_hit_cost'],
             'agent_clearance_cost': safety['agent_clearance_cost'],
             'agent_boundary_cost': safety['agent_boundary_cost'],
@@ -835,13 +837,15 @@ class TorchMultiAgentTracking:
             boundary_clearance_cost = torch.zeros(
                 batch, cameras, device=self.device, dtype=self.dtype
             )
-        boundary_cost = (
-            self.boundary_overflow_cost * collision_info['agent_boundary_overflow']
-            + boundary_clearance_cost
-        )
-        agent_safety_cost = hit_cost + clearance_cost + boundary_cost
+        boundary_overflow = self.boundary_overflow_cost * collision_info['agent_boundary_overflow']
+        boundary_cost = boundary_overflow + boundary_clearance_cost
+        agent_hard_cost = hit_cost + boundary_overflow
+        agent_soft_cost = clearance_cost + boundary_clearance_cost
+        agent_safety_cost = agent_hard_cost + agent_soft_cost
         return {
             'agent_safety_cost': agent_safety_cost,
+            'agent_hard_cost': agent_hard_cost,
+            'agent_soft_cost': agent_soft_cost,
             'agent_hit_cost': hit_cost,
             'agent_clearance_cost': clearance_cost,
             'agent_boundary_cost': boundary_cost,
@@ -1192,12 +1196,19 @@ class TorchMultiAgentTracking:
         is_loaded = (sel(self.target_goal_bits) != 0).any(dim=-1).to(self.dtype)
         is_active_task = sel(self.active_tracking_tasks).to(self.dtype)
         sight = torch.full_like(is_loaded, self.config.target_sight_range)
+        # Gate by is_active_task: consecutive_tracked_steps is only reset on warehouse
+        # delivery/pickup, so a completed task would otherwise carry stale 1.0 progress.
+        tracking_progress = (
+            sel(self.consecutive_tracked_steps).to(self.dtype)
+            / max(float(self.checking_step_threshold), 1.0)
+        ).clamp(0.0, 1.0) * is_active_task
         return torch.cat(
             [
                 sel(self.target_location),
                 sight.unsqueeze(-1),
                 is_loaded.unsqueeze(-1),
                 is_active_task.unsqueeze(-1),
+                tracking_progress.unsqueeze(-1),
             ],
             dim=-1,
         )

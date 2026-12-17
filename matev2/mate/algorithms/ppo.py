@@ -12,7 +12,7 @@ from torch.nn import functional as F
 from mate.algorithms.actions import discrete_camera_actions
 from mate.algorithms.model import CentralizedCritic, CommunicationPolicy
 
-__all__ = ['PPOTrainer', 'ReturnScaler', 'ValueNorm', 'RolloutBuffer', 'compute_gae']
+__all__ = ['PPOTrainer', 'PIDLagrangian', 'ReturnScaler', 'ValueNorm', 'RolloutBuffer', 'compute_gae']
 
 
 def _make_adam(params_or_groups, **kwargs) -> torch.optim.Adam:
@@ -235,6 +235,119 @@ class ValueNorm:
         self.debiasing_term = float(state.get('debiasing_term', 0.0))
 
 
+class PIDLagrangian:
+    """Stooke et al. (ICML 2020) PID-Lagrangian multiplier for safety constraints.
+
+    Applies EMA cost smoothing, one-sided proportional/derivative damping (reacting only
+    when violation worsens), anti-windup integral clipping, and a warm start so early
+    trajectories are not completely unconstrained.
+    """
+
+    def __init__(
+        self,
+        budget: float,
+        *,
+        kp: float = 2.0,
+        ki: float = 0.2,
+        kd: float = 2.0,
+        ema_alpha: float = 0.8,
+        init_lambda: float = 1.0,
+        lambda_min: float = 0.0,
+        lambda_max: float = 10.0,
+        warmup_iterations: int = 0,
+    ) -> None:
+        if budget < 0.0:
+            raise ValueError('PIDLagrangian budget must be nonnegative.')
+        if kp < 0.0 or ki < 0.0 or kd < 0.0:
+            raise ValueError('PID gains must be nonnegative.')
+        if not 0.0 <= ema_alpha < 1.0:
+            raise ValueError('ema_alpha must be in [0, 1).')
+        if lambda_min > lambda_max:
+            raise ValueError('lambda_min must be <= lambda_max.')
+        if warmup_iterations < 0:
+            raise ValueError('warmup_iterations must be nonnegative.')
+        self.budget = float(budget)
+        self.kp = float(kp)
+        self.ki = float(ki)
+        self.kd = float(kd)
+        self.ema_alpha = float(ema_alpha)
+        self.init_lambda = float(init_lambda)
+        self.lambda_min = float(lambda_min)
+        self.lambda_max = float(lambda_max)
+        self.warmup_iterations = int(warmup_iterations)
+
+        self.step_count = 0
+        self.integral = min(max(self.init_lambda, self.lambda_min), self.lambda_max)
+        self.value = self.integral
+        self.ema_cost: Optional[float] = None
+        self.prev_ema: Optional[float] = None
+
+    def update(self, observed_cost: float) -> float:
+        cost = float(observed_cost)
+        self.step_count += 1
+        if self.ema_cost is None:
+            self.ema_cost = cost
+            self.prev_ema = cost
+        else:
+            self.ema_cost = self.ema_alpha * self.ema_cost + (1.0 - self.ema_alpha) * cost
+
+        if self.step_count <= self.warmup_iterations:
+            self.value = min(max(self.init_lambda, self.lambda_min), self.lambda_max)
+            self.integral = self.value
+            self.prev_ema = self.ema_cost
+            return self.value
+
+        delta = self.ema_cost - self.budget
+        p_term = self.kp * max(0.0, delta)
+        self.integral = min(
+            max(self.integral + self.ki * delta, self.lambda_min),
+            self.lambda_max,
+        )
+        d_term = self.kd * max(0.0, self.ema_cost - self.prev_ema)
+        self.value = min(
+            max(self.integral + p_term + d_term, self.lambda_min),
+            self.lambda_max,
+        )
+        self.prev_ema = self.ema_cost
+        return self.value
+
+    def state_dict(self) -> Dict[str, object]:
+        return {
+            'budget': float(self.budget),
+            'kp': float(self.kp),
+            'ki': float(self.ki),
+            'kd': float(self.kd),
+            'ema_alpha': float(self.ema_alpha),
+            'init_lambda': float(self.init_lambda),
+            'lambda_min': float(self.lambda_min),
+            'lambda_max': float(self.lambda_max),
+            'warmup_iterations': int(self.warmup_iterations),
+            'step_count': int(self.step_count),
+            'integral': float(self.integral),
+            'value': float(self.value),
+            'ema_cost': self.ema_cost,
+            'prev_ema': self.prev_ema,
+        }
+
+    def load_state_dict(self, state: Dict[str, object]) -> None:
+        self.budget = float(state.get('budget', self.budget))
+        self.kp = float(state.get('kp', self.kp))
+        self.ki = float(state.get('ki', self.ki))
+        self.kd = float(state.get('kd', self.kd))
+        self.ema_alpha = float(state.get('ema_alpha', self.ema_alpha))
+        self.init_lambda = float(state.get('init_lambda', self.init_lambda))
+        self.lambda_min = float(state.get('lambda_min', self.lambda_min))
+        self.lambda_max = float(state.get('lambda_max', self.lambda_max))
+        self.warmup_iterations = int(state.get('warmup_iterations', self.warmup_iterations))
+        self.step_count = int(state.get('step_count', 0))
+        self.integral = float(state.get('integral', self.integral))
+        self.value = float(state.get('value', self.value))
+        ema_cost = state.get('ema_cost')
+        prev_ema = state.get('prev_ema')
+        self.ema_cost = None if ema_cost is None else float(ema_cost)
+        self.prev_ema = None if prev_ema is None else float(prev_ema)
+
+
 @dataclass
 class RolloutBatch:
     observations: torch.Tensor
@@ -245,10 +358,13 @@ class RolloutBatch:
     # critic and each policy head to be corrected by its own advantage.
     task_rewards: torch.Tensor
     safety_costs: torch.Tensor
-    # Raw-scale breakdown of the safety cost, for diagnostics only.
+    # Raw-scale breakdown of the safety cost, for strict CMDP split and diagnostics.
     hit_costs: torch.Tensor
     clearance_costs: torch.Tensor
     boundary_costs: torch.Tensor
+    hard_costs: torch.Tensor
+    soft_costs: torch.Tensor
+    agent_obstacle_collisions: torch.Tensor
     dones: torch.Tensor
     terminations: torch.Tensor
     truncations: torch.Tensor
@@ -284,6 +400,7 @@ class RolloutBatch:
     task_returns: Optional[torch.Tensor] = None
     cost_advantages: Optional[torch.Tensor] = None
     cost_returns: Optional[torch.Tensor] = None
+    soft_cost_advantages: Optional[torch.Tensor] = None
     advantages: Optional[torch.Tensor] = None
     returns: Optional[torch.Tensor] = None
     # Rewards stored in ``rewards`` are already divided by this factor; every reported
@@ -304,6 +421,9 @@ class RolloutBuffer:
     _hit_costs: List[torch.Tensor] = field(default_factory=list)
     _clearance_costs: List[torch.Tensor] = field(default_factory=list)
     _boundary_costs: List[torch.Tensor] = field(default_factory=list)
+    _hard_costs: List[torch.Tensor] = field(default_factory=list)
+    _soft_costs: List[torch.Tensor] = field(default_factory=list)
+    _agent_obstacle_collisions: List[torch.Tensor] = field(default_factory=list)
     _dones: List[torch.Tensor] = field(default_factory=list)
     _terminations: List[torch.Tensor] = field(default_factory=list)
     _truncations: List[torch.Tensor] = field(default_factory=list)
@@ -361,6 +481,10 @@ class RolloutBuffer:
         mean_coverage_rate: torch.Tensor,
         edge_prob_mean: torch.Tensor,
         state: Optional[torch.Tensor] = None,
+        *,
+        hard_cost: Optional[torch.Tensor] = None,
+        soft_cost: Optional[torch.Tensor] = None,
+        agent_obstacle_collision: Optional[torch.Tensor] = None,
     ) -> None:
         self._observations.append(observation.detach().clone())
         self._actions.append(action.detach().clone())
@@ -369,6 +493,22 @@ class RolloutBuffer:
         self._hit_costs.append(hit_cost.detach().clone())
         self._clearance_costs.append(clearance_cost.detach().clone())
         self._boundary_costs.append(boundary_cost.detach().clone())
+        self._hard_costs.append(
+            (safety_cost if hard_cost is None else hard_cost).detach().clone()
+        )
+        self._soft_costs.append(
+            (torch.zeros_like(safety_cost) if soft_cost is None else soft_cost).detach().clone()
+        )
+        self._agent_obstacle_collisions.append(
+            (
+                torch.zeros_like(safety_cost, dtype=torch.bool)
+                if agent_obstacle_collision is None
+                else agent_obstacle_collision
+            )
+            .detach()
+            .clone()
+            .bool()
+        )
         self._dones.append(done.detach().clone().bool())
         self._terminations.append(terminated.detach().clone().bool())
         self._truncations.append(truncated.detach().clone().bool())
@@ -412,6 +552,7 @@ class RolloutBuffer:
         *,
         task_norm: Optional['ValueNorm'] = None,
         cost_norm: Optional['ValueNorm'] = None,
+        use_hard_cost_critic: bool = False,
     ) -> RolloutBatch:
         if not self._observations or self._next_observation is None or self._last_values is None:
             raise RuntimeError('The rollout must contain transitions and be finished first.')
@@ -422,9 +563,14 @@ class RolloutBuffer:
         hit_costs = torch.stack(self._hit_costs)
         clearance_costs = torch.stack(self._clearance_costs)
         boundary_costs = torch.stack(self._boundary_costs)
+        raw_hard_costs = torch.stack(self._hard_costs)
+        raw_soft_costs = torch.stack(self._soft_costs)
+        agent_obstacle_collisions = torch.stack(self._agent_obstacle_collisions)
         reward_scale = float(reward_scale)
         task_rewards = raw_task_rewards * reward_scale
         safety_costs = raw_safety_costs * reward_scale
+        hard_costs = raw_hard_costs * reward_scale
+        soft_costs = raw_soft_costs * reward_scale
         rewards = task_rewards - safety_costs
         dones = torch.stack(self._dones)
         terminations = torch.stack(self._terminations)
@@ -528,8 +674,9 @@ class RolloutBuffer:
             truncations=truncations,
             bootstrap_values=boot_task,
         )
+        cost_target_signal = hard_costs if use_hard_cost_critic else safety_costs
         cost_advantages, cost_returns = compute_gae(
-            safety_costs,
+            cost_target_signal,
             values_cost,
             terminations,
             last_cost,
@@ -538,6 +685,23 @@ class RolloutBuffer:
             truncations=truncations,
             bootstrap_values=boot_cost,
         )
+        if use_hard_cost_critic:
+            # Soft clearance/boundary guidance uses an unscaled discounted return minus batch
+            # mean so it never gets multiplied by PID lambda_safe or biased at rollout ends.
+            tail_scale = 1.0 / max(1.0 - gamma, 1e-4)
+            _, soft_returns = compute_gae(
+                soft_costs,
+                torch.zeros_like(soft_costs),
+                terminations,
+                soft_costs[-1] * tail_scale,
+                gamma=gamma,
+                gae_lambda=1.0,
+                truncations=truncations,
+                bootstrap_values=soft_costs * tail_scale,
+            )
+            soft_cost_advantages = soft_returns - soft_returns.mean()
+        else:
+            soft_cost_advantages = torch.zeros_like(cost_advantages)
         return RolloutBatch(
             observations=observations,
             actions=actions,
@@ -547,6 +711,9 @@ class RolloutBuffer:
             hit_costs=hit_costs,
             clearance_costs=clearance_costs,
             boundary_costs=boundary_costs,
+            hard_costs=hard_costs,
+            soft_costs=soft_costs,
+            agent_obstacle_collisions=agent_obstacle_collisions,
             dones=dones,
             terminations=terminations,
             truncations=truncations,
@@ -581,6 +748,7 @@ class RolloutBuffer:
             task_returns=task_returns.detach(),
             cost_advantages=cost_advantages.detach(),
             cost_returns=cost_returns.detach(),
+            soft_cost_advantages=soft_cost_advantages.detach(),
             advantages=(task_advantages - cost_advantages).detach(),
             returns=(task_returns - cost_returns).detach(),
             reward_scale=reward_scale,
@@ -621,6 +789,15 @@ class PPOTrainer:
         critic: Optional[CentralizedCritic] = None,
         critic_lr: Optional[float] = None,
         value_normalization: bool = True,
+        safety_budget: Optional[float] = None,
+        safety_pid_kp: float = 2.0,
+        safety_pid_ki: float = 0.2,
+        safety_pid_kd: float = 2.0,
+        safety_pid_ema: float = 0.8,
+        safety_lambda_init: float = 1.0,
+        safety_lambda_max: float = 10.0,
+        safety_warmup_iterations: int = 0,
+        soft_cost_weight: float = 1.0,
     ):
         self.policy = policy
         self.env = env
@@ -721,6 +898,24 @@ class PPOTrainer:
             self.critic_optimizer = _make_adam(
                 self.critic.parameters(), lr=critic_optimizer_lr
             )
+        if soft_cost_weight < 0.0:
+            raise ValueError('soft_cost_weight must be nonnegative.')
+        self.soft_cost_weight = float(soft_cost_weight)
+        self.safety_pid: Optional[PIDLagrangian] = (
+            PIDLagrangian(
+                float(safety_budget),
+                kp=safety_pid_kp,
+                ki=safety_pid_ki,
+                kd=safety_pid_kd,
+                ema_alpha=safety_pid_ema,
+                init_lambda=safety_lambda_init,
+                lambda_min=0.0,
+                lambda_max=safety_lambda_max,
+                warmup_iterations=safety_warmup_iterations,
+            )
+            if safety_budget is not None
+            else None
+        )
         seq_fn = getattr(self.policy, 'evaluate_actions_sequence', None)
         self._actor_seq_accepts_expected_grad = (
             seq_fn is not None and 'need_expected_grad' in inspect.signature(seq_fn).parameters
@@ -829,6 +1024,21 @@ class PPOTrainer:
                     info.get('agent_boundary_cost', torch.zeros_like(reward)),
                     device=observation.device,
                     dtype=observation.dtype,
+                )
+                hard_cost = torch.as_tensor(
+                    info.get('agent_hard_cost', safety_cost),
+                    device=observation.device,
+                    dtype=observation.dtype,
+                )
+                soft_cost = torch.as_tensor(
+                    info.get('agent_soft_cost', torch.zeros_like(reward)),
+                    device=observation.device,
+                    dtype=observation.dtype,
+                )
+                agent_obstacle_collision = torch.as_tensor(
+                    info.get('agent_collision_obstacle', torch.zeros_like(reward, dtype=torch.bool)),
+                    device=observation.device,
+                    dtype=torch.bool,
                 )
                 net_reward = task_reward - safety_cost
                 raw_episode_return = raw_episode_return + net_reward.mean(dim=-1)
@@ -953,6 +1163,9 @@ class PPOTrainer:
                     mean_coverage_rate,
                     output.edge_prob_mean,
                     state,
+                    hard_cost=hard_cost,
+                    soft_cost=soft_cost,
+                    agent_obstacle_collision=agent_obstacle_collision,
                 )
                 observation = next_observation
                 hidden = output.next_hidden
@@ -987,6 +1200,7 @@ class PPOTrainer:
             1.0,
             task_norm=self.task_value_norm if self.value_normalization else None,
             cost_norm=self.cost_value_norm if self.value_normalization else None,
+            use_hard_cost_critic=self.safety_pid is not None,
         )
 
     @staticmethod
@@ -1189,8 +1403,16 @@ class PPOTrainer:
         # Subtract first, normalise second. Normalising the cost advantage on its own would,
         # once avoidance matures and the residual cost is ~O(1e-3), blow that numerical jitter
         # up into an O(1) penalty.
+        active_beta_cost = (
+            self.safety_pid.value if self.safety_pid is not None else self.cost_advantage_weight
+        )
+        soft_cost_term = (
+            self.soft_cost_weight * rollout.soft_cost_advantages
+            if self.safety_pid is not None and rollout.soft_cost_advantages is not None
+            else 0.0
+        )
         adv_mov = self._normalize_advantage(
-            rollout.task_advantages - self.cost_advantage_weight * rollout.cost_advantages
+            rollout.task_advantages - active_beta_cost * rollout.cost_advantages - soft_cost_term
         )
         batch = rollout.observations.size(1)
         effective_minibatches = min(self.num_minibatches, batch)
@@ -1364,7 +1586,21 @@ class PPOTrainer:
             'mean_hit_cost': float(rollout.hit_costs.mean()),
             'mean_clearance_cost': float(rollout.clearance_costs.mean()),
             'mean_boundary_cost': float(rollout.boundary_costs.mean()),
+            'mean_hard_cost': float(rollout.hard_costs.mean()) / scale,
+            'mean_soft_cost': float(rollout.soft_costs.mean()) / scale,
+            'agent_obstacle_step_rate': float(rollout.agent_obstacle_collisions.float().mean()),
+            'safety_lambda': float(active_beta_cost),
         }
+        if self.safety_pid is not None:
+            observed_obs_rate = last_stats['agent_obstacle_step_rate']
+            safety_violation = observed_obs_rate - self.safety_pid.budget
+            self.safety_pid.update(observed_obs_rate)
+            last_stats['safety_budget'] = float(self.safety_pid.budget)
+            last_stats['safety_violation'] = float(safety_violation)
+            last_stats['safety_lambda'] = float(self.safety_pid.value)
+            last_stats['safety_ema_cost'] = float(
+                observed_obs_rate if self.safety_pid.ema_cost is None else self.safety_pid.ema_cost
+            )
         if early_stopped:
             last_stats['early_stopped'] = 1.0
         if self.comm_budget is not None and not scheduler_disabled:

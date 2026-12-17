@@ -468,6 +468,38 @@ def main() -> None:
         help='communication topology mode: learned Gumbel scheduler, always-full graph, or zero-communication isolated policy',
     )
     parser.add_argument(
+        '--encoder-type',
+        choices=('entity', 'mlp'),
+        default='entity',
+        help='observation encoder architecture: permutation-invariant masked cross-attention or flat 2-layer MLP',
+    )
+    parser.add_argument(
+        '--safety-budget',
+        type=float,
+        default=None,
+        help='target per-agent obstacle collision step rate for PID-Lagrangian safety constraint; None disables PID and keeps fixed --cost-advantage-weight',
+    )
+    parser.add_argument('--safety-pid-kp', type=float, default=2.0)
+    parser.add_argument('--safety-pid-ki', type=float, default=0.2)
+    parser.add_argument('--safety-pid-kd', type=float, default=2.0)
+    parser.add_argument('--safety-pid-ema', type=float, default=0.8)
+    parser.add_argument('--safety-lambda-init', type=float, default=1.0)
+    parser.add_argument('--safety-lambda-max', type=float, default=10.0)
+    parser.add_argument('--safety-warmup-iterations', type=int, default=0)
+    parser.add_argument('--soft-cost-weight', type=float, default=1.0)
+    parser.add_argument(
+        '--clearance-cost-weight-end',
+        type=float,
+        default=None,
+        help='optional final clearance_cost_weight after linear annealing; None keeps constant',
+    )
+    parser.add_argument(
+        '--clearance-decay-iterations',
+        type=int,
+        default=None,
+        help='iterations over which clearance_cost_weight anneals to --clearance-cost-weight-end; defaults to --iterations',
+    )
+    parser.add_argument(
         '--swanlab',
         action='store_true',
         help='log metrics directly to SwanLab during training.',
@@ -505,6 +537,18 @@ def main() -> None:
         parser.error('cost-advantage-weight must be nonnegative.')
     if args.target_kl is not None and args.target_kl <= 0:
         parser.error('target-kl must be positive when set.')
+    if args.safety_budget is not None and not 0.0 <= args.safety_budget <= 1.0:
+        parser.error('safety-budget must be in [0, 1].')
+    if min(args.safety_pid_kp, args.safety_pid_ki, args.safety_pid_kd, args.safety_lambda_init, args.safety_lambda_max, args.soft_cost_weight) < 0:
+        parser.error('PID safety parameters and soft-cost-weight must be nonnegative.')
+    if not 0.0 <= args.safety_pid_ema < 1.0:
+        parser.error('safety-pid-ema must be in [0, 1).')
+    if args.safety_warmup_iterations < 0:
+        parser.error('safety-warmup-iterations must be nonnegative.')
+    if args.clearance_cost_weight_end is not None and args.clearance_cost_weight_end < 0:
+        parser.error('clearance-cost-weight-end must be nonnegative.')
+    if args.clearance_decay_iterations is not None and args.clearance_decay_iterations <= 0:
+        parser.error('clearance-decay-iterations must be positive.')
     # One dict, used for the training env, every evaluation env and the checkpoint record, so
     # the reward the policy is trained on and the reward it is scored on cannot drift apart.
     safety_kwargs = {
@@ -539,8 +583,17 @@ def main() -> None:
     env = TorchMultiCamera(
         args.config, num_envs=args.num_envs, device=device, seed=args.seed, **safety_kwargs
     )
+    entity_layout = (
+        (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        if args.encoder_type == 'entity'
+        else None
+    )
     policy = CommunicationPolicy(
-        env.observation_dim, hidden_dim=128, gat_dim=256, action_dim=25
+        env.observation_dim,
+        hidden_dim=128,
+        gat_dim=256,
+        action_dim=25,
+        entity_layout=entity_layout,
     ).to(device)
     trainer = PPOTrainer(
         policy,
@@ -560,6 +613,15 @@ def main() -> None:
         comm_warmup_iterations=args.comm_warmup_iterations,
         critic_lr=args.critic_lr,
         value_normalization=not args.no_value_normalization,
+        safety_budget=args.safety_budget,
+        safety_pid_kp=args.safety_pid_kp,
+        safety_pid_ki=args.safety_pid_ki,
+        safety_pid_kd=args.safety_pid_kd,
+        safety_pid_ema=args.safety_pid_ema,
+        safety_lambda_init=args.safety_lambda_init,
+        safety_lambda_max=args.safety_lambda_max,
+        safety_warmup_iterations=args.safety_warmup_iterations,
+        soft_cost_weight=args.soft_cost_weight,
     )
 
     start_iteration = 0
@@ -591,6 +653,8 @@ def main() -> None:
         # like the return scaler: resuming must not restart the dual ascent from zero.
         if 'comm_lambda' in checkpoint:
             trainer.comm_lambda = float(checkpoint['comm_lambda'])
+        if 'safety_pid' in checkpoint and trainer.safety_pid is not None and checkpoint['safety_pid'] is not None:
+            trainer.safety_pid.load_state_dict(checkpoint['safety_pid'])
         if 'update_count' in checkpoint:
             trainer.update_count = int(checkpoint['update_count'])
         start_iteration = int(checkpoint['iteration'])
@@ -648,6 +712,13 @@ def main() -> None:
         else 1.0
     )
 
+    clearance_decay_iters = (
+        args.clearance_decay_iterations
+        if args.clearance_decay_iterations is not None
+        else args.iterations
+    )
+    base_clearance_weight = float(args.clearance_cost_weight)
+
     for iteration in range(start_iteration + 1, start_iteration + args.iterations + 1):
         if args.graph_mode == 'zero':
             policy.scheduler.force_zero_graph = True
@@ -671,6 +742,11 @@ def main() -> None:
             if trainer.critic_optimizer is not None:
                 for group in trainer.critic_optimizer.param_groups:
                     group['lr'] = base_critic_lr * lr_factor
+        if args.clearance_cost_weight_end is not None:
+            clr_progress = min((iteration - 1) / max(clearance_decay_iters - 1, 1), 1.0)
+            env.env.clearance_cost_weight = base_clearance_weight + clr_progress * (
+                args.clearance_cost_weight_end - base_clearance_weight
+            )
         start_time = time.perf_counter()
         entropy_schedule_step += 1
         schedule_progress = min(
@@ -690,12 +766,17 @@ def main() -> None:
             'learning_rate': float(trainer.optimizer.param_groups[0]['lr']),
             'entropy_coef': trainer.entropy_coef,
             'entropy_schedule_step': entropy_schedule_step,
+            'clearance_cost_weight': float(env.env.clearance_cost_weight),
             **stats,
         }
         if trainer.critic_optimizer is not None:
             record['critic_learning_rate'] = float(trainer.critic_optimizer.param_groups[0]['lr'])
 
         if args.eval_every and iteration % args.eval_every == 0:
+            eval_safety_kwargs = {
+                **safety_kwargs,
+                'clearance_cost_weight': float(env.env.clearance_cost_weight),
+            }
             evaluation = evaluate_policy(
                 policy,
                 args.config,
@@ -703,7 +784,7 @@ def main() -> None:
                 num_envs=args.eval_envs,
                 device=device,
                 seed=args.seed + 100_000 + iteration,
-                safety_kwargs=safety_kwargs,
+                safety_kwargs=eval_safety_kwargs,
             )
             record.update(evaluation)
             if evaluation['eval_mean_return'] > best_eval_return:
@@ -736,6 +817,7 @@ def main() -> None:
             'cost_value_norm': trainer.cost_value_norm.state_dict(),
             'return_scaler': trainer.return_scaler.state_dict(),
             'comm_lambda': trainer.comm_lambda,
+            'safety_pid': trainer.safety_pid.state_dict() if trainer.safety_pid is not None else None,
             'update_count': trainer.update_count,
             'best_eval_return': best_eval_return,
             'arguments': config_record,

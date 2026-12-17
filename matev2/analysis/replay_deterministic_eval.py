@@ -62,7 +62,15 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
     )
     env.env.auto_reset = False
     observation = env.reset()
-    policy = CommunicationPolicy(env.observation_dim).to(device)
+    encoder_type = run_args.get("encoder_type")
+    if encoder_type is None:
+        encoder_type = "entity" if any(k.startswith("observation_encoder.self_mlp") for k in checkpoint["policy"]) else "mlp"
+    entity_layout = (
+        (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        if encoder_type == "entity"
+        else None
+    )
+    policy = CommunicationPolicy(env.observation_dim, entity_layout=entity_layout).to(device)
     policy.load_state_dict(checkpoint["policy"])
     graph_mode = run_args.get("graph_mode", "learned")
     policy.scheduler.force_zero_graph = graph_mode == "zero"

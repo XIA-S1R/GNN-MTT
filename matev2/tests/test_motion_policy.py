@@ -563,6 +563,27 @@ class OptimizationEquivalenceTests(unittest.TestCase):
             self.assertTrue(torch.equal(info_a['success_rate'], info_b['success_rate']))
             self.assertTrue(torch.equal(info_a['mean_coverage_rate'], info_b['mean_coverage_rate']))
 
+    def test_target_public_tracking_progress_clamped_and_zeroed_on_completion(self) -> None:
+        from mate import constants as consts
+
+        self.assertEqual(consts.TARGET_STATE_DIM_PUBLIC, 6)
+        env = TorchMultiAgentTracking(
+            'MATE-4v8-9.yaml', num_envs=1, device='cpu', seed=17, auto_reset=False
+        )
+        env.reset()
+        env.active_tracking_tasks[0].zero_()
+        env.active_tracking_tasks[0, 0] = True
+        env.consecutive_tracked_steps[0, 0] = env.checking_step_threshold // 2
+        env.active_tracking_tasks[0, 1] = False
+        # Simulate completed task before warehouse handover: consecutive_tracked_steps is still >= Psi_m,
+        # but active_tracking_tasks is False, so public progress must be 0.0 (never stale 1.0).
+        env.consecutive_tracked_steps[0, 1] = env.checking_step_threshold
+
+        pub = env._target_states_public(lambda t: t)
+        self.assertEqual(pub.shape[-1], 6)
+        self.assertAlmostEqual(float(pub[0, 0, -1]), 0.5, places=6)
+        self.assertEqual(float(pub[0, 1, -1]), 0.0)
+
 
 if __name__ == '__main__':
     unittest.main()

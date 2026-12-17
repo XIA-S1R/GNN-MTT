@@ -7,8 +7,11 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from mate import constants as consts
+
 __all__ = [
     'CommunicationPolicy',
+    'EntityCentricEncoder',
     'PolicyOutput',
     'CentralizedCritic',
     'CriticOutput',
@@ -312,6 +315,179 @@ class MaskedSelfAttention(nn.Module):
         return torch.matmul(attention, value)
 
 
+class _EntityCrossAttention(nn.Module):
+    """Multi-head cross-attention with a learnable null token to prevent empty-mask NaNs."""
+
+    def __init__(self, query_dim: int, token_dim: int, embed_dim: int, num_heads: int = 4) -> None:
+        super().__init__()
+        if embed_dim % num_heads != 0:
+            raise ValueError('embed_dim must be divisible by num_heads.')
+        self.embed_dim = int(embed_dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.embed_dim // self.num_heads
+        self.token_mlp = nn.Sequential(
+            nn.Linear(token_dim, self.embed_dim),
+            nn.ReLU(),
+            nn.Linear(self.embed_dim, self.embed_dim),
+        )
+        # Always-visible null token guarantees every softmax row has >= 1 unmasked entry.
+        self.null_token = nn.Parameter(torch.empty(1, 1, self.embed_dim))
+        nn.init.normal_(self.null_token, mean=0.0, std=0.02)
+        self.q_proj = nn.Linear(query_dim, self.embed_dim)
+        self.k_proj = nn.Linear(self.embed_dim, self.embed_dim)
+        self.v_proj = nn.Linear(self.embed_dim, self.embed_dim)
+        self.out_proj = nn.Linear(self.embed_dim, self.embed_dim)
+
+    def forward(
+        self,
+        query_feat: torch.Tensor,
+        raw_tokens: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        batch = query_feat.size(0)
+        q = self.q_proj(query_feat).view(batch, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        null = self.null_token.expand(batch, -1, -1)
+        if raw_tokens.size(1) > 0:
+            tok_emb = self.token_mlp(raw_tokens)
+            all_tokens = torch.cat((tok_emb, null), dim=1)
+            all_mask = torch.cat((valid_mask, valid_mask.new_ones(batch, 1)), dim=1)
+        else:
+            all_tokens = null
+            all_mask = valid_mask.new_ones(batch, 1)
+        seq_len = all_tokens.size(1)
+        k = self.k_proj(all_tokens).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(all_tokens).view(batch, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-1, -2)) * (self.head_dim ** -0.5)
+        scores = scores.masked_fill(~all_mask[:, None, None, :], float('-inf'))
+        attn = torch.softmax(scores, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).reshape(batch, self.embed_dim)
+        return self.out_proj(out)
+
+
+class EntityCentricEncoder(nn.Module):
+    """Permutation-invariant masked cross-attention encoder over semantic entity groups."""
+
+    def __init__(
+        self,
+        num_cameras: int,
+        num_targets: int,
+        num_obstacles: int,
+        *,
+        hidden_dim: int = 128,
+        embed_dim: int = 64,
+        num_heads: int = 4,
+    ) -> None:
+        super().__init__()
+        self.num_cameras = int(num_cameras)
+        self.num_targets = int(num_targets)
+        self.num_obstacles = int(num_obstacles)
+        self.hidden_dim = int(hidden_dim)
+        self.embed_dim = int(embed_dim)
+        self.observation_dim = consts.camera_observation_dim(
+            self.num_cameras, self.num_targets, self.num_obstacles
+        )
+        self._slices = consts.camera_observation_indices(
+            self.num_cameras, self.num_targets, self.num_obstacles
+        )
+        self_dim = consts.PRESERVED_DIM + consts.CAMERA_STATE_DIM_PRIVATE
+        self.self_mlp = nn.Sequential(
+            nn.LayerNorm(self_dim),
+            nn.Linear(self_dim, self.embed_dim),
+            nn.ReLU(),
+            nn.Linear(self.embed_dim, self.embed_dim),
+            nn.ReLU(),
+        )
+        self.target_attn = _EntityCrossAttention(
+            self.embed_dim, consts.TARGET_STATE_DIM_PUBLIC, self.embed_dim, num_heads=num_heads
+        )
+        self.obstacle_attn = _EntityCrossAttention(
+            self.embed_dim, 8, self.embed_dim, num_heads=num_heads
+        )
+        self.teammate_attn = _EntityCrossAttention(
+            self.embed_dim, consts.CAMERA_STATE_DIM_PUBLIC, self.embed_dim, num_heads=num_heads
+        )
+        nearest_dim = self.embed_dim // 2
+        self.nearest_obs_proj = nn.Sequential(
+            nn.Linear(8, nearest_dim),
+            nn.ReLU(),
+        )
+        fusion_dim = 4 * self.embed_dim + nearest_dim
+        self.fusion = nn.Sequential(
+            nn.Linear(fusion_dim, self.hidden_dim),
+            nn.ReLU(),
+        )
+
+    def forward(self, observation: torch.Tensor) -> torch.Tensor:
+        leading = observation.shape[:-1]
+        x = observation.reshape(-1, self.observation_dim)
+        batch = x.size(0)
+        s0, s1, s2, s3, s4, s5 = self._slices
+
+        preserved = x[:, s0:s1]
+        camera_private = x[:, s1:s2]
+        self_emb = self.self_mlp(torch.cat((preserved, camera_private), dim=-1))
+
+        if self.num_targets > 0:
+            target_raw = x[:, s2:s3].view(batch, self.num_targets, consts.TARGET_STATE_DIM_PUBLIC + 1)
+            target_tokens = target_raw[..., :-1]
+            target_mask = target_raw[..., -1] > 0.5
+        else:
+            target_tokens = x.new_zeros(batch, 0, consts.TARGET_STATE_DIM_PUBLIC)
+            target_mask = x.new_zeros(batch, 0, dtype=torch.bool)
+        target_ctx = self.target_attn(self_emb, target_tokens, target_mask)
+
+        if self.num_obstacles > 0:
+            obs_raw = x[:, s3:s4].view(batch, self.num_obstacles, consts.OBSTACLE_STATE_DIM + 1)
+            obstacle_mask = obs_raw[..., -1] > 0.5
+            # Recover physical units before computing Euclidean gap: ObservationPipeline scales
+            # (dx, dy) and radius under different ranges, and unscaled zero-padding maps to -1.
+            dx_phys = obs_raw[..., 0] * consts.TERRAIN_WIDTH
+            dy_phys = obs_raw[..., 1] * consts.TERRAIN_WIDTH
+            r_phys = (obs_raw[..., 2] + 1.0) * (0.5 * consts.TERRAIN_SIZE)
+            cam_r_phys = (camera_private[:, 2:3] + 1.0) * (0.5 * consts.TERRAIN_SIZE)
+            dist_phys = (dx_phys.square() + dy_phys.square()).clamp_min(1e-12).sqrt()
+            gap_phys = dist_phys - r_phys - cam_r_phys
+            nx = dx_phys / dist_phys.clamp_min(1e-6)
+            ny = dy_phys / dist_phys.clamp_min(1e-6)
+            gap_lin = (gap_phys / 500.0).clamp(-0.5, 4.0)
+            prox_near = torch.exp(-gap_phys.clamp_min(0.0) / 100.0)
+            prox_close = 1.0 / (1.0 + gap_phys.clamp_min(0.0) / 40.0)
+            obs_tokens = torch.stack(
+                (obs_raw[..., 0], obs_raw[..., 1], obs_raw[..., 2], nx, ny, gap_lin, prox_near, prox_close),
+                dim=-1,
+            )
+            obstacle_ctx = self.obstacle_attn(self_emb, obs_tokens, obstacle_mask)
+
+            masked_gap = gap_phys.masked_fill(~obstacle_mask, 1e9)
+            nearest_idx = masked_gap.argmin(dim=-1)
+            row_idx = torch.arange(batch, device=x.device)
+            nearest_token = obs_tokens[row_idx, nearest_idx]
+            has_obs = obstacle_mask.any(dim=-1, keepdim=True).to(x.dtype)
+            nearest_obs_emb = self.nearest_obs_proj(nearest_token) * has_obs
+        else:
+            obs_tokens = x.new_zeros(batch, 0, 8)
+            obstacle_mask = x.new_zeros(batch, 0, dtype=torch.bool)
+            obstacle_ctx = self.obstacle_attn(self_emb, obs_tokens, obstacle_mask)
+            nearest_obs_emb = x.new_zeros(batch, self.embed_dim // 2)
+
+        if self.num_cameras > 0:
+            cam_raw = x[:, s4:s5].view(batch, self.num_cameras, consts.CAMERA_STATE_DIM_PUBLIC + 1)
+            teammate_tokens = cam_raw[..., :-1]
+            camera_mask = cam_raw[..., -1] > 0.5
+            self_idx = preserved[:, 3].round().long().clamp(0, self.num_cameras - 1)
+            is_self = F.one_hot(self_idx, num_classes=self.num_cameras).bool()
+            teammate_mask = camera_mask & ~is_self
+        else:
+            teammate_tokens = x.new_zeros(batch, 0, consts.CAMERA_STATE_DIM_PUBLIC)
+            teammate_mask = x.new_zeros(batch, 0, dtype=torch.bool)
+        teammate_ctx = self.teammate_attn(self_emb, teammate_tokens, teammate_mask)
+
+        fused = torch.cat(
+            (self_emb, target_ctx, obstacle_ctx, teammate_ctx, nearest_obs_emb), dim=-1
+        )
+        return self.fusion(fused).view(*leading, self.hidden_dim)
+
+
 class CommunicationPolicy(nn.Module):
     """Decentralised GRU-GAT-Gumbel communication actor policy."""
 
@@ -324,6 +500,7 @@ class CommunicationPolicy(nn.Module):
         action_dim: int = 25,
         key_dim: Optional[int] = None,
         gumbel_temperature: float = 1.0,
+        entity_layout: Optional[Tuple[int, int, int]] = None,
     ):
         super().__init__()
         if observation_dim <= 0 or hidden_dim <= 0 or gat_dim <= 0 or action_dim <= 0:
@@ -331,14 +508,26 @@ class CommunicationPolicy(nn.Module):
         self.observation_dim = int(observation_dim)
         self.hidden_dim = int(hidden_dim)
         self.action_dim = int(action_dim)
+        self.entity_layout = tuple(int(v) for v in entity_layout) if entity_layout is not None else None
 
-        self.observation_encoder = nn.Sequential(
-            nn.LayerNorm(observation_dim),
-            nn.Linear(observation_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-        )
+        if self.entity_layout is not None:
+            expected_dim = consts.camera_observation_dim(*self.entity_layout)
+            if self.observation_dim != expected_dim:
+                raise ValueError(
+                    f'entity_layout={self.entity_layout} requires observation_dim={expected_dim}, '
+                    f'got {self.observation_dim}.'
+                )
+            self.observation_encoder = EntityCentricEncoder(
+                *self.entity_layout, hidden_dim=hidden_dim
+            )
+        else:
+            self.observation_encoder = nn.Sequential(
+                nn.LayerNorm(observation_dim),
+                nn.Linear(observation_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.ReLU(),
+            )
         self.gru = nn.GRU(hidden_dim, hidden_dim)
         self.gat = FullGraphAttention(hidden_dim, gat_dim)
         self.scheduler = GraphScheduler(gat_dim, temperature=gumbel_temperature)
