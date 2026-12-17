@@ -982,7 +982,40 @@ class SplitHeadTests(unittest.TestCase):
         self.assertIn('mean_hard_cost', stats)
         self.assertIn('mean_soft_cost', stats)
         self.assertIn('agent_obstacle_step_rate', stats)
+        self.assertIn('agent_inter_uav_step_rate', stats)
+        self.assertIn('agent_collision_step_rate', stats)
         self.assertAlmostEqual(stats['safety_budget'], 0.05, places=6)
+        # Hard cost must contain only collision impacts (hit_cost); boundary_overflow lives in soft_cost.
+        self.assertTrue(torch.allclose(rollout.hard_costs, rollout.hit_costs, atol=1e-6))
+
+    def test_camera_safety_sense_range_and_unified_teammate_collision_encoder(self) -> None:
+        config = load_config('MATE-4v8-9-mobile.yaml', max_episode_steps=4)
+        self.assertAlmostEqual(config.camera_safety_sense_range, 400.0)
+        env = TorchMultiCamera(config, num_envs=1, device='cpu', seed=3)
+        env.reset()
+        # Place cam 0 at (0, 0) facing +x (0 deg, 45 deg FOV); cam 1 behind at (-200, 0) (<400);
+        # cam 2 behind at (-500, 0) (>400); cam 3 far at (0, 700).
+        env.env.camera_location[0] = torch.tensor(
+            [[0.0, 0.0], [-200.0, 0.0], [-500.0, 0.0], [0.0, 700.0]], dtype=env.env.dtype
+        )
+        env.env.camera_orientation[0].fill_(0.0)
+        env.env.camera_viewing_angle[0].fill_(45.0)
+        env.env._compute_view_masks()
+        mask0 = env.env.camera_camera_view_mask[0, 0]
+        self.assertTrue(bool(mask0[0]))   # self-loop
+        self.assertTrue(bool(mask0[1]))   # rear teammate within safety_sense_range=400
+        self.assertFalse(bool(mask0[2]))  # rear teammate beyond 400 and outside FOV
+        self.assertFalse(bool(mask0[3]))  # side teammate beyond 400 and outside FOV
+
+        # Obstacle-free layout (num_obstacles=0, num_cameras=4) still routes teammates through collision branch.
+        env_no_obs = TorchMultiCamera('MATE-4v8-0.yaml', num_envs=2, device='cpu', seed=11)
+        obs_no_obs = env_no_obs.reset()
+        layout_no_obs = (env_no_obs.num_cameras, env_no_obs.env.num_targets, env_no_obs.env.num_obstacles)
+        policy_no_obs = CommunicationPolicy(
+            env_no_obs.observation_dim, hidden_dim=32, gat_dim=32, key_dim=16, entity_layout=layout_no_obs
+        )
+        out = policy_no_obs(obs_no_obs)
+        self.assertTrue(torch.isfinite(out.logits).all())
 
 
 if __name__ == '__main__':

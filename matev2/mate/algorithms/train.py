@@ -75,6 +75,9 @@ def evaluate_policy(
     episode_obstacle_agent_steps = torch.zeros(
         num_envs, device=device, dtype=torch.int64
     )
+    episode_inter_uav_agent_steps = torch.zeros(
+        num_envs, device=device, dtype=torch.int64
+    )
     # Rising-edge obstacle contacts per agent: separates "leaned on one obstacle for 300
     # steps" from "bounced into 20 different obstacles".
     episode_obstacle_agent_hits = torch.zeros(num_envs, device=device, dtype=torch.int64)
@@ -114,6 +117,7 @@ def evaluate_policy(
             episode_lengths += 1
             episode_contact_steps += info['collision'].to(torch.int64)
             episode_obstacle_agent_steps += info['agent_collision_obstacle'].to(torch.int64).sum(dim=-1)
+            episode_inter_uav_agent_steps += info['agent_collision_inter_uav'].to(torch.int64).sum(dim=-1)
             episode_obstacle_agent_hits += info['agent_obstacle_hit'].to(torch.int64).sum(dim=-1)
             episode_inter_uav |= info['collision_inter_uav']
             graph_density_sum += output.graph_density.mean().to(torch.float64)
@@ -136,6 +140,10 @@ def evaluate_policy(
                                 episode_obstacle_agent_steps[row]
                             )
                             / max(float(episode_lengths[row]) * env.num_cameras, 1.0),
+                            'agent_inter_uav_step_rate': float(
+                                episode_inter_uav_agent_steps[row]
+                            )
+                            / max(float(episode_lengths[row]) * env.num_cameras, 1.0),
                             'agent_obstacle_hits': float(episode_obstacle_agent_hits[row])
                             / float(env.num_cameras),
                             'mean_coverage_rate': float(info['mean_coverage_rate'][row]),
@@ -156,6 +164,7 @@ def evaluate_policy(
                     episode_inter_uav[row] = False
                     episode_contact_steps[row] = 0
                     episode_obstacle_agent_steps[row] = 0
+                    episode_inter_uav_agent_steps[row] = 0
                     episode_obstacle_agent_hits[row] = 0
                     if len(records) >= episodes:
                         break
@@ -188,6 +197,7 @@ def evaluate_policy(
         'eval_mean_clearance_cost': mean('clearance_cost'),
         'eval_mean_boundary_cost': mean('boundary_cost'),
         'eval_agent_obstacle_step_rate': mean('agent_obstacle_step_rate'),
+        'eval_agent_inter_uav_step_rate': mean('agent_inter_uav_step_rate'),
         'eval_agent_obstacle_hits': mean('agent_obstacle_hits'),
         'eval_inter_uav_collision_rate': mean('collision_inter_uav'),
         'eval_contact_steps': mean('contact_steps'),

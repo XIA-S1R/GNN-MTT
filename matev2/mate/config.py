@@ -19,6 +19,7 @@ CAMERA_DEFAULTS = {
     'radius': 40.0,
     'min_viewing_angle': 90.0,
     'max_sight_range': 500.0,
+    'safety_sense_range': 400.0,
     'rotation_step': 5.0,
     'zooming_step': 2.5,
 }
@@ -61,6 +62,7 @@ class MateConfig:
     camera_rotation_step: float
     camera_zooming_step: float
     camera_step_size: float
+    camera_safety_sense_range: float
 
     target_boxes: EntityBoxes
     target_step_size: float
@@ -224,6 +226,11 @@ def load_config(
     camera.setdefault('step_size', target['step_size'])
     if not camera['step_size'] > 0.0:
         raise ValueError(f'`camera.step_size` must be a positive number. Got {camera["step_size"]}.')
+    safety_sense_range = float(camera['safety_sense_range'])
+    if safety_sense_range < 0.0:
+        raise ValueError(
+            f'`camera.safety_sense_range` must be non-negative. Got {safety_sense_range}.'
+        )
 
     checking_step = int(config.get('checking_step', 0) or _default_checking_step(camera, target))
     if checking_step <= 0:
@@ -259,6 +266,7 @@ def load_config(
         camera_rotation_step=float(camera['rotation_step']),
         camera_zooming_step=float(camera['zooming_step']),
         camera_step_size=float(camera['step_size']),
+        camera_safety_sense_range=safety_sense_range,
         target_boxes=target_boxes,
         target_step_size=float(target['step_size']),
         target_sight_range=float(target['sight_range']),

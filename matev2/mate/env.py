@@ -839,8 +839,11 @@ class TorchMultiAgentTracking:
             )
         boundary_overflow = self.boundary_overflow_cost * collision_info['agent_boundary_overflow']
         boundary_cost = boundary_overflow + boundary_clearance_cost
-        agent_hard_cost = hit_cost + boundary_overflow
-        agent_soft_cost = clearance_cost + boundary_clearance_cost
+        # Strict cost decomposition: PID-Lagrangian constrains pulsed collision impacts
+        # (`hit_cost` = obstacle + inter-UAV contacts) so boundary overflow and clearance
+        # potentials remain protected by fixed `soft_cost_weight` even if `safety_lambda -> 0`.
+        agent_hard_cost = hit_cost
+        agent_soft_cost = clearance_cost + boundary_cost
         agent_safety_cost = agent_hard_cost + agent_soft_cost
         return {
             'agent_safety_cost': agent_safety_cost,
@@ -886,9 +889,15 @@ class TorchMultiAgentTracking:
             see_through=see_through,
         )
         self.camera_target_view_mask = combined_masks[:, :, :self.num_targets]
-        self.camera_camera_view_mask = (
-            combined_masks[:, :, self.num_targets:] | self._camera_eye
-        )
+        fov_camera_mask = combined_masks[:, :, self.num_targets:] | self._camera_eye
+        if cfg.camera_safety_sense_range > 0.0 and self.num_cameras > 1:
+            cam_dist = torch.linalg.vector_norm(
+                self.camera_location.unsqueeze(1) - self.camera_location.unsqueeze(2), dim=-1
+            )
+            safety_sense_mask = cam_dist < cfg.camera_safety_sense_range
+            self.camera_camera_view_mask = fov_camera_mask | safety_sense_mask
+        else:
+            self.camera_camera_view_mask = fov_camera_mask
 
         if self.compute_target_obs:
             rel_tc = self.camera_location.unsqueeze(1) - self.target_location.unsqueeze(2)

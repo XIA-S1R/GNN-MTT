@@ -401,14 +401,14 @@ class EntityCentricEncoder(nn.Module):
             self.embed_dim, consts.TARGET_STATE_DIM_PUBLIC, self.embed_dim, num_heads=num_heads
         )
         self.obstacle_attn = _EntityCrossAttention(
-            self.embed_dim, 8, self.embed_dim, num_heads=num_heads
+            self.embed_dim, 9, self.embed_dim, num_heads=num_heads
         )
         self.teammate_attn = _EntityCrossAttention(
             self.embed_dim, consts.CAMERA_STATE_DIM_PUBLIC, self.embed_dim, num_heads=num_heads
         )
         nearest_dim = self.embed_dim // 2
         self.nearest_obs_proj = nn.Sequential(
-            nn.Linear(8, nearest_dim),
+            nn.Linear(9, nearest_dim),
             nn.ReLU(),
         )
         fusion_dim = 4 * self.embed_dim + nearest_dim
@@ -416,6 +416,40 @@ class EntityCentricEncoder(nn.Module):
             nn.Linear(fusion_dim, self.hidden_dim),
             nn.ReLU(),
         )
+
+    @staticmethod
+    def _build_collision_tokens(
+        raw_geom: torch.Tensor, cam_r_phys: torch.Tensor, is_teammate_val: float
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Recover physical units before computing Euclidean gap: ObservationPipeline scales
+        # (dx, dy) and radius under different ranges, and unscaled zero-padding maps to -1.
+        # Obstacles and camera public states share identical bounds on their first 3 dims.
+        dx_phys = raw_geom[..., 0] * consts.TERRAIN_WIDTH
+        dy_phys = raw_geom[..., 1] * consts.TERRAIN_WIDTH
+        r_phys = (raw_geom[..., 2] + 1.0) * (0.5 * consts.TERRAIN_SIZE)
+        dist_phys = (dx_phys.square() + dy_phys.square()).clamp_min(1e-12).sqrt()
+        gap_phys = dist_phys - r_phys - cam_r_phys
+        nx = dx_phys / dist_phys.clamp_min(1e-6)
+        ny = dy_phys / dist_phys.clamp_min(1e-6)
+        gap_lin = (gap_phys / 500.0).clamp(-0.5, 4.0)
+        prox_near = torch.exp(-gap_phys.clamp_min(0.0) / 100.0)
+        prox_close = 1.0 / (1.0 + gap_phys.clamp_min(0.0) / 40.0)
+        is_teammate = torch.full_like(dx_phys, float(is_teammate_val))
+        tokens = torch.stack(
+            (
+                raw_geom[..., 0],
+                raw_geom[..., 1],
+                raw_geom[..., 2],
+                nx,
+                ny,
+                gap_lin,
+                prox_near,
+                prox_close,
+                is_teammate,
+            ),
+            dim=-1,
+        )
+        return tokens, gap_phys
 
     def forward(self, observation: torch.Tensor) -> torch.Tensor:
         leading = observation.shape[:-1]
@@ -436,40 +470,6 @@ class EntityCentricEncoder(nn.Module):
             target_mask = x.new_zeros(batch, 0, dtype=torch.bool)
         target_ctx = self.target_attn(self_emb, target_tokens, target_mask)
 
-        if self.num_obstacles > 0:
-            obs_raw = x[:, s3:s4].view(batch, self.num_obstacles, consts.OBSTACLE_STATE_DIM + 1)
-            obstacle_mask = obs_raw[..., -1] > 0.5
-            # Recover physical units before computing Euclidean gap: ObservationPipeline scales
-            # (dx, dy) and radius under different ranges, and unscaled zero-padding maps to -1.
-            dx_phys = obs_raw[..., 0] * consts.TERRAIN_WIDTH
-            dy_phys = obs_raw[..., 1] * consts.TERRAIN_WIDTH
-            r_phys = (obs_raw[..., 2] + 1.0) * (0.5 * consts.TERRAIN_SIZE)
-            cam_r_phys = (camera_private[:, 2:3] + 1.0) * (0.5 * consts.TERRAIN_SIZE)
-            dist_phys = (dx_phys.square() + dy_phys.square()).clamp_min(1e-12).sqrt()
-            gap_phys = dist_phys - r_phys - cam_r_phys
-            nx = dx_phys / dist_phys.clamp_min(1e-6)
-            ny = dy_phys / dist_phys.clamp_min(1e-6)
-            gap_lin = (gap_phys / 500.0).clamp(-0.5, 4.0)
-            prox_near = torch.exp(-gap_phys.clamp_min(0.0) / 100.0)
-            prox_close = 1.0 / (1.0 + gap_phys.clamp_min(0.0) / 40.0)
-            obs_tokens = torch.stack(
-                (obs_raw[..., 0], obs_raw[..., 1], obs_raw[..., 2], nx, ny, gap_lin, prox_near, prox_close),
-                dim=-1,
-            )
-            obstacle_ctx = self.obstacle_attn(self_emb, obs_tokens, obstacle_mask)
-
-            masked_gap = gap_phys.masked_fill(~obstacle_mask, 1e9)
-            nearest_idx = masked_gap.argmin(dim=-1)
-            row_idx = torch.arange(batch, device=x.device)
-            nearest_token = obs_tokens[row_idx, nearest_idx]
-            has_obs = obstacle_mask.any(dim=-1, keepdim=True).to(x.dtype)
-            nearest_obs_emb = self.nearest_obs_proj(nearest_token) * has_obs
-        else:
-            obs_tokens = x.new_zeros(batch, 0, 8)
-            obstacle_mask = x.new_zeros(batch, 0, dtype=torch.bool)
-            obstacle_ctx = self.obstacle_attn(self_emb, obs_tokens, obstacle_mask)
-            nearest_obs_emb = x.new_zeros(batch, self.embed_dim // 2)
-
         if self.num_cameras > 0:
             cam_raw = x[:, s4:s5].view(batch, self.num_cameras, consts.CAMERA_STATE_DIM_PUBLIC + 1)
             teammate_tokens = cam_raw[..., :-1]
@@ -478,9 +478,45 @@ class EntityCentricEncoder(nn.Module):
             is_self = F.one_hot(self_idx, num_classes=self.num_cameras).bool()
             teammate_mask = camera_mask & ~is_self
         else:
+            cam_raw = None
             teammate_tokens = x.new_zeros(batch, 0, consts.CAMERA_STATE_DIM_PUBLIC)
             teammate_mask = x.new_zeros(batch, 0, dtype=torch.bool)
         teammate_ctx = self.teammate_attn(self_emb, teammate_tokens, teammate_mask)
+
+        cam_r_phys = (camera_private[:, 2:3] + 1.0) * (0.5 * consts.TERRAIN_SIZE)
+        hazard_token_parts = []
+        hazard_mask_parts = []
+        hazard_gap_parts = []
+        if self.num_obstacles > 0:
+            obs_raw = x[:, s3:s4].view(batch, self.num_obstacles, consts.OBSTACLE_STATE_DIM + 1)
+            obstacle_mask = obs_raw[..., -1] > 0.5
+            obs_tokens, obs_gap = self._build_collision_tokens(obs_raw[..., :3], cam_r_phys, 0.0)
+            hazard_token_parts.append(obs_tokens)
+            hazard_mask_parts.append(obstacle_mask)
+            hazard_gap_parts.append(obs_gap)
+        if cam_raw is not None and self.num_cameras > 1:
+            tm_col_tokens, tm_gap = self._build_collision_tokens(cam_raw[..., :3], cam_r_phys, 1.0)
+            hazard_token_parts.append(tm_col_tokens)
+            hazard_mask_parts.append(teammate_mask)
+            hazard_gap_parts.append(tm_gap)
+
+        if hazard_token_parts:
+            hazard_tokens = torch.cat(hazard_token_parts, dim=1)
+            hazard_mask = torch.cat(hazard_mask_parts, dim=1)
+            hazard_gap = torch.cat(hazard_gap_parts, dim=1)
+            obstacle_ctx = self.obstacle_attn(self_emb, hazard_tokens, hazard_mask)
+
+            masked_gap = hazard_gap.masked_fill(~hazard_mask, 1e9)
+            nearest_idx = masked_gap.argmin(dim=-1)
+            row_idx = torch.arange(batch, device=x.device)
+            nearest_token = hazard_tokens[row_idx, nearest_idx]
+            has_hazard = hazard_mask.any(dim=-1, keepdim=True).to(x.dtype)
+            nearest_obs_emb = self.nearest_obs_proj(nearest_token) * has_hazard
+        else:
+            obstacle_ctx = self.obstacle_attn(
+                self_emb, x.new_zeros(batch, 0, 9), x.new_zeros(batch, 0, dtype=torch.bool)
+            )
+            nearest_obs_emb = x.new_zeros(batch, self.embed_dim // 2)
 
         fused = torch.cat(
             (self_emb, target_ctx, obstacle_ctx, teammate_ctx, nearest_obs_emb), dim=-1

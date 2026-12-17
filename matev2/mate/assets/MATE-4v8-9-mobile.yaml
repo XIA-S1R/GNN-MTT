@@ -21,6 +21,7 @@ camera:
 
   min_viewing_angle: 45.0
   max_sight_range: 650.0
+  safety_sense_range: 400.0
   rotation_step: 20.0
   zooming_step: 2.5
   radius: 40.0

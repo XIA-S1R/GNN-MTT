@@ -365,6 +365,8 @@ class RolloutBatch:
     hard_costs: torch.Tensor
     soft_costs: torch.Tensor
     agent_obstacle_collisions: torch.Tensor
+    agent_inter_uav_collisions: torch.Tensor
+    agent_collisions: torch.Tensor
     dones: torch.Tensor
     terminations: torch.Tensor
     truncations: torch.Tensor
@@ -424,6 +426,8 @@ class RolloutBuffer:
     _hard_costs: List[torch.Tensor] = field(default_factory=list)
     _soft_costs: List[torch.Tensor] = field(default_factory=list)
     _agent_obstacle_collisions: List[torch.Tensor] = field(default_factory=list)
+    _agent_inter_uav_collisions: List[torch.Tensor] = field(default_factory=list)
+    _agent_collisions: List[torch.Tensor] = field(default_factory=list)
     _dones: List[torch.Tensor] = field(default_factory=list)
     _terminations: List[torch.Tensor] = field(default_factory=list)
     _truncations: List[torch.Tensor] = field(default_factory=list)
@@ -485,6 +489,8 @@ class RolloutBuffer:
         hard_cost: Optional[torch.Tensor] = None,
         soft_cost: Optional[torch.Tensor] = None,
         agent_obstacle_collision: Optional[torch.Tensor] = None,
+        agent_inter_uav_collision: Optional[torch.Tensor] = None,
+        agent_collision: Optional[torch.Tensor] = None,
     ) -> None:
         self._observations.append(observation.detach().clone())
         self._actions.append(action.detach().clone())
@@ -499,16 +505,24 @@ class RolloutBuffer:
         self._soft_costs.append(
             (torch.zeros_like(safety_cost) if soft_cost is None else soft_cost).detach().clone()
         )
-        self._agent_obstacle_collisions.append(
-            (
-                torch.zeros_like(safety_cost, dtype=torch.bool)
-                if agent_obstacle_collision is None
-                else agent_obstacle_collision
-            )
-            .detach()
-            .clone()
-            .bool()
+        obs_col = (
+            torch.zeros_like(safety_cost, dtype=torch.bool)
+            if agent_obstacle_collision is None
+            else agent_obstacle_collision
+        ).detach().clone().bool()
+        uav_col = (
+            torch.zeros_like(safety_cost, dtype=torch.bool)
+            if agent_inter_uav_collision is None
+            else agent_inter_uav_collision
+        ).detach().clone().bool()
+        all_col = (
+            (obs_col | uav_col)
+            if agent_collision is None
+            else agent_collision.detach().clone().bool()
         )
+        self._agent_obstacle_collisions.append(obs_col)
+        self._agent_inter_uav_collisions.append(uav_col)
+        self._agent_collisions.append(all_col)
         self._dones.append(done.detach().clone().bool())
         self._terminations.append(terminated.detach().clone().bool())
         self._truncations.append(truncated.detach().clone().bool())
@@ -566,6 +580,8 @@ class RolloutBuffer:
         raw_hard_costs = torch.stack(self._hard_costs)
         raw_soft_costs = torch.stack(self._soft_costs)
         agent_obstacle_collisions = torch.stack(self._agent_obstacle_collisions)
+        agent_inter_uav_collisions = torch.stack(self._agent_inter_uav_collisions)
+        agent_collisions = torch.stack(self._agent_collisions)
         reward_scale = float(reward_scale)
         task_rewards = raw_task_rewards * reward_scale
         safety_costs = raw_safety_costs * reward_scale
@@ -714,6 +730,8 @@ class RolloutBuffer:
             hard_costs=hard_costs,
             soft_costs=soft_costs,
             agent_obstacle_collisions=agent_obstacle_collisions,
+            agent_inter_uav_collisions=agent_inter_uav_collisions,
+            agent_collisions=agent_collisions,
             dones=dones,
             terminations=terminations,
             truncations=truncations,
@@ -1040,6 +1058,16 @@ class PPOTrainer:
                     device=observation.device,
                     dtype=torch.bool,
                 )
+                agent_inter_uav_collision = torch.as_tensor(
+                    info.get('agent_collision_inter_uav', torch.zeros_like(reward, dtype=torch.bool)),
+                    device=observation.device,
+                    dtype=torch.bool,
+                )
+                agent_collision = torch.as_tensor(
+                    info.get('agent_collision', agent_obstacle_collision | agent_inter_uav_collision),
+                    device=observation.device,
+                    dtype=torch.bool,
+                )
                 net_reward = task_reward - safety_cost
                 raw_episode_return = raw_episode_return + net_reward.mean(dim=-1)
                 any_finished = ('done_indices' in info) if env_auto_reset else bool(finished.any())
@@ -1166,6 +1194,8 @@ class PPOTrainer:
                     hard_cost=hard_cost,
                     soft_cost=soft_cost,
                     agent_obstacle_collision=agent_obstacle_collision,
+                    agent_inter_uav_collision=agent_inter_uav_collision,
+                    agent_collision=agent_collision,
                 )
                 observation = next_observation
                 hidden = output.next_hidden
@@ -1589,12 +1619,14 @@ class PPOTrainer:
             'mean_hard_cost': float(rollout.hard_costs.mean()) / scale,
             'mean_soft_cost': float(rollout.soft_costs.mean()) / scale,
             'agent_obstacle_step_rate': float(rollout.agent_obstacle_collisions.float().mean()),
+            'agent_inter_uav_step_rate': float(rollout.agent_inter_uav_collisions.float().mean()),
+            'agent_collision_step_rate': float(rollout.agent_collisions.float().mean()),
             'safety_lambda': float(active_beta_cost),
         }
         if self.safety_pid is not None:
-            observed_obs_rate = last_stats['agent_obstacle_step_rate']
-            safety_violation = observed_obs_rate - self.safety_pid.budget
-            self.safety_pid.update(observed_obs_rate)
+            observed_collision_rate = last_stats['agent_collision_step_rate']
+            safety_violation = observed_collision_rate - self.safety_pid.budget
+            self.safety_pid.update(observed_collision_rate)
             last_stats['safety_budget'] = float(self.safety_pid.budget)
             last_stats['safety_violation'] = float(safety_violation)
             last_stats['safety_lambda'] = float(self.safety_pid.value)
