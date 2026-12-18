@@ -31,6 +31,8 @@ from mate.env import (
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
     TASK_COMPLETION_BONUS,
+    TRACKING_BASE_REWARD,
+    TRACKING_PROGRESS_REWARD,
 )
 from mate.multicamera import TorchMultiCamera
 
@@ -43,6 +45,8 @@ SAFETY_DEFAULTS = {
     'boundary_clearance_weight': BOUNDARY_CLEARANCE_WEIGHT,
     'boundary_safe_margin': BOUNDARY_SAFE_MARGIN,
     'task_completion_bonus': TASK_COMPLETION_BONUS,
+    'tracking_base_reward': TRACKING_BASE_REWARD,
+    'tracking_progress_reward': TRACKING_PROGRESS_REWARD,
 }
 
 

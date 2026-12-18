@@ -507,6 +507,37 @@ class SuccessRateAndBonusTests(unittest.TestCase):
         r_after = env._apply_tracking_side_effects()
         self.assertEqual(float(r_after[0]), 0.0)
 
+    def test_harvest_progress_quadratic_reward_and_clamping(self) -> None:
+        env = TorchMultiAgentTracking(
+            'MATE-4v8-9.yaml', num_envs=1, device='cpu', seed=19, auto_reset=False,
+            tracking_base_reward=0.8, tracking_progress_reward=0.8, task_completion_bonus=15.0,
+        )
+        env.reset()
+        psi_m = int(env.checking_step_threshold)
+        env.active_tracking_tasks[0].zero_()
+        env.active_tracking_tasks[0, 0] = True
+        env.camera_target_view_mask[0].zero_()
+        env.camera_target_view_mask[0, 0, 0] = True
+        env.tracked_bits[0].zero_()
+        env.tracked_bits[0, 0] = True
+
+        # Step 1 (Psi becomes 1): 0.8 + 0.8 * (1 / psi_m)^2.
+        env.consecutive_tracked_steps[0, 0] = 0
+        r1 = float(env._apply_tracking_side_effects()[0])
+        self.assertAlmostEqual(r1, 0.8 + 0.8 * (1.0 / psi_m) ** 2, places=6)
+
+        # Mid-progress (Psi becomes psi_m // 2): 0.8 + 0.8 * 0.5^2 = 1.0 when psi_m is even.
+        half = psi_m // 2
+        env.consecutive_tracked_steps[0, 0] = half - 1
+        rm = float(env._apply_tracking_side_effects()[0])
+        self.assertAlmostEqual(rm, 0.8 + 0.8 * (half / float(psi_m)) ** 2, places=6)
+
+        # Completion step (Psi becomes psi_m): 0.8 + 0.8 * 1.0^2 + 15.0 = 16.6.
+        env.consecutive_tracked_steps[0, 0] = psi_m - 1
+        rc = float(env._apply_tracking_side_effects()[0])
+        self.assertAlmostEqual(rc, 0.8 + 0.8 + 15.0, places=6)
+        self.assertFalse(bool(env.active_tracking_tasks[0, 0]))
+
 
 class OptimizationEquivalenceTests(unittest.TestCase):
     def test_obstruct_steps_vectorized_matches_sequential_including_multi_hit(self) -> None:

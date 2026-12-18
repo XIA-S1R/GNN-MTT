@@ -23,6 +23,8 @@ from mate.env import (
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
     TASK_COMPLETION_BONUS,
+    TRACKING_BASE_REWARD,
+    TRACKING_PROGRESS_REWARD,
 )
 from mate.multicamera import TorchMultiCamera
 
@@ -406,6 +408,18 @@ def main() -> None:
         help='team reward bonus awarded once when a target reaches checking_step (Psi_m)',
     )
     parser.add_argument(
+        '--tracking-base-reward',
+        type=float,
+        default=TRACKING_BASE_REWARD,
+        help='baseline per-step tracking reward w_0 in (w_0 + w_2 * rho^2) * exp(-eps*(N-1))',
+    )
+    parser.add_argument(
+        '--tracking-progress-reward',
+        type=float,
+        default=TRACKING_PROGRESS_REWARD,
+        help='quadratic progress reward weight w_2 in (w_0 + w_2 * rho^2) * exp(-eps*(N-1))',
+    )
+    parser.add_argument(
         '--comm-budget',
         type=float,
         default=None,
@@ -440,6 +454,12 @@ def main() -> None:
     parser.add_argument('--eval-envs', type=int, default=8)
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--resume', type=Path)
+    parser.add_argument(
+        '--init-weights',
+        type=Path,
+        default=None,
+        help='load only actor (policy) weights from checkpoint for clean fine-tuning from iteration 0',
+    )
     parser.add_argument(
         '--no-return-normalization',
         action='store_true',
@@ -561,6 +581,8 @@ def main() -> None:
         parser.error('clearance-decay-iterations must be positive.')
     # One dict, used for the training env, every evaluation env and the checkpoint record, so
     # the reward the policy is trained on and the reward it is scored on cannot drift apart.
+    if args.resume is not None and args.init_weights is not None:
+        parser.error('--resume and --init-weights are mutually exclusive.')
     safety_kwargs = {
         'collision_hit_cost': args.collision_hit_cost,
         'collision_stick_cost': args.collision_stick_cost,
@@ -570,6 +592,8 @@ def main() -> None:
         'boundary_clearance_weight': args.boundary_clearance_weight,
         'boundary_safe_margin': args.boundary_safe_margin,
         'task_completion_bonus': args.task_completion_bonus,
+        'tracking_base_reward': args.tracking_base_reward,
+        'tracking_progress_reward': args.tracking_progress_reward,
     }
     if any(value < 0 for value in safety_kwargs.values()):
         parser.error('every safety-cost weight must be nonnegative.')
@@ -637,6 +661,9 @@ def main() -> None:
     start_iteration = 0
     entropy_schedule_step = 0
     best_eval_return = float('-inf')
+    if args.init_weights is not None:
+        init_ckpt = torch.load(args.init_weights, map_location=device, weights_only=False)
+        policy.load_state_dict(init_ckpt['policy'])
     if args.resume is not None:
         checkpoint = torch.load(args.resume, map_location=device, weights_only=False)
         policy.load_state_dict(checkpoint['policy'])
@@ -693,6 +720,7 @@ def main() -> None:
     config_record = vars(args).copy()
     config_record['output_dir'] = str(output_dir)
     config_record['resume'] = str(args.resume) if args.resume else None
+    config_record['init_weights'] = str(args.init_weights) if args.init_weights else None
     config_record['resolved_device'] = str(device)
     config_path = output_dir / 'run_config.json'
     if not config_path.exists():
