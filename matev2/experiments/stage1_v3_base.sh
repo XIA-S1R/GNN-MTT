@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Stage 1: V4 structural validation & full baseline on MATE-4v8-9-mobile.yaml
+# Usage (ONLY after user approval):
+#   STAGE1_PHASE=v4a_entity    bash experiments/stage1_v3_base.sh   # 250-iter Entity-Attention + Psi/Psi_m
+#   STAGE1_PHASE=v4a_full      bash experiments/stage1_v3_base.sh   # 800-iter Entity-Attention + Route A (fixed beta=3.0)
+#   STAGE1_PHASE=v4b_pid       bash experiments/stage1_v3_base.sh   # 250-iter + PID-Lagrangian + soft clearance
+#   STAGE1_PHASE=full          bash experiments/stage1_v3_base.sh   # 1200-iter full V4 baseline (PID-Lagrangian)
+#   STAGE1_PHASE=v4_harvest_ft bash experiments/stage1_v3_base.sh   # 250-iter warm-start harvest reward check
+
+cd /home/sim/matev2
+PYTHON_BIN="${PYTHON_BIN:-/home/sim/venvs/mate_swanlab_20261201/bin/python}"
+PHASE="${STAGE1_PHASE:-v4b_pid}"
+SEED="${SEED:-0}"
+RUN_TAG="${RUN_TAG:-r1}"
+
+extra_safety_args=()
+case "$PHASE" in
+  v4a_entity)
+    ITERS=250
+    RUN_NAME="v4-stage1a-entity-${RUN_TAG}-250iter-seed${SEED}"
+    extra_safety_args+=(
+      --cost-advantage-weight 3.0
+      --collision-stick-cost 0.25
+      --clearance-cost-weight 0.10
+      --clearance-safe-margin 50.0
+    )
+    ;;
+  v4a_full)
+    ITERS=800
+    RUN_NAME="v4-stage1a-entity-${RUN_TAG}-800iter-seed${SEED}"
+    extra_safety_args+=(
+      --cost-advantage-weight 3.0
+      --collision-stick-cost 0.25
+      --clearance-cost-weight 0.10
+      --clearance-safe-margin 50.0
+    )
+    ;;
+  v4b_pid)
+    ITERS=250
+    RUN_NAME="v4-stage1b-pid-${RUN_TAG}-250iter-seed${SEED}"
+    extra_safety_args+=(
+      --safety-budget 0.05
+      --safety-pid-kp 2.0
+      --safety-pid-ki 0.2
+      --safety-pid-kd 2.0
+      --safety-pid-ema 0.8
+      --safety-lambda-init 1.0
+      --safety-lambda-max 8.0
+      --safety-warmup-iterations 30
+      --soft-cost-weight 1.0
+      --collision-stick-cost 0.25
+      --clearance-cost-weight 0.10
+      --clearance-cost-weight-end 0.02
+      --clearance-decay-iterations 250
+      --clearance-safe-margin 50.0
+    )
+    ;;
+  full)
+    ITERS="${ITERS:-1200}"
+    RUN_NAME="v4-stage1-pid-${RUN_TAG}-${ITERS}iter-seed${SEED}"
+    extra_safety_args+=(
+      --safety-budget 0.05
+      --safety-pid-kp 2.0
+      --safety-pid-ki 0.2
+      --safety-pid-kd 2.0
+      --safety-pid-ema 0.8
+      --safety-lambda-init 1.0
+      --safety-lambda-max 8.0
+      --safety-warmup-iterations 30
+      --soft-cost-weight 1.0
+      --boundary-overflow-cost 0.8
+      --collision-stick-cost 0.25
+      --clearance-cost-weight 0.10
+      --clearance-cost-weight-end 0.02
+      --clearance-decay-iterations 800
+      --clearance-safe-margin 50.0
+    )
+    ;;
+  quarantine)
+    ITERS=250
+    RUN_NAME="v4-stage1-quarantine-${RUN_TAG}-250iter-seed${SEED}"
+    extra_safety_args+=(
+      --safety-budget 0.05
+      --safety-pid-kp 2.0
+      --safety-pid-ki 0.2
+      --safety-pid-kd 2.0
+      --safety-pid-ema 0.8
+      --safety-lambda-init 1.0
+      --safety-lambda-max 8.0
+      --safety-warmup-iterations 30
+      --soft-cost-weight 1.0
+      --collision-stick-cost 0.25
+      --clearance-cost-weight 0.10
+      --clearance-cost-weight-end 0.02
+      --clearance-decay-iterations 250
+      --clearance-safe-margin 50.0
+    )
+    ;;
+  v4_harvest_ft)
+    ITERS="${ITERS:-250}"
+    RUN_NAME="v4-harvest-ft-${RUN_TAG}-${ITERS}iter-seed${SEED}"
+    INIT_CKPT="${INIT_CKPT:-runs/v4-stage1-pid-r1-1200iter-seed0/checkpoint_best.pt}"
+    LR_START=6e-4
+    LR_END=2e-4
+    CRITIC_LR=1.5e-3
+    ENTROPY_START=0.005
+    ENTROPY_END=0.001
+    ENTROPY_DECAY="${ITERS}"
+    FREEZE_ITERS=0
+    BONUS=15.0
+    extra_safety_args+=(
+      --init-weights "$INIT_CKPT"
+      --tracking-base-reward 0.8
+      --tracking-progress-reward 0.8
+      --safety-budget 0.05
+      --safety-pid-kp 2.0
+      --safety-pid-ki 0.2
+      --safety-pid-kd 2.0
+      --safety-pid-ema 0.8
+      --safety-lambda-init 0.5
+      --safety-lambda-max 8.0
+      --safety-warmup-iterations 15
+      --soft-cost-weight 1.0
+      --boundary-overflow-cost 0.8
+      --collision-stick-cost 0.25
+      --clearance-cost-weight 0.05
+      --clearance-cost-weight-end 0.02
+      --clearance-decay-iterations "$ITERS"
+      --clearance-safe-margin 50.0
+    )
+    ;;
+  *)
+    echo "Unknown STAGE1_PHASE=$PHASE (expected v4a_entity, v4a_full, v4b_pid, full, quarantine, or v4_harvest_ft)" >&2
+    exit 1
+    ;;
+esac
+
+OUTPUT_DIR="runs/${RUN_NAME}"
+LR_START="${LR_START:-2e-3}"
+LR_END="${LR_END:-4e-4}"
+CRITIC_LR_ARG=()
+if [[ -n "${CRITIC_LR:-}" ]]; then
+  CRITIC_LR_ARG=(--critic-lr "$CRITIC_LR")
+fi
+ENTROPY_START="${ENTROPY_START:-0.01}"
+ENTROPY_END="${ENTROPY_END:-0.001}"
+ENTROPY_DECAY="${ENTROPY_DECAY:-400}"
+FREEZE_ITERS="${FREEZE_ITERS:-30}"
+BONUS="${BONUS:-3.0}"
+
+exec "$PYTHON_BIN" -u -m mate.algorithms.train \
+  --config MATE-4v8-9-mobile.yaml \
+  --num-envs 16 \
+  --steps 600 \
+  --iterations "$ITERS" \
+  --device cuda \
+  --seed "$SEED" \
+  --encoder-type entity \
+  --learning-rate "$LR_START" \
+  --lr-end "$LR_END" \
+  --lr-decay-iterations "$ITERS" \
+  --lr-schedule cosine \
+  --scheduler-lr 2e-4 \
+  --scheduler-weight-decay 1e-4 \
+  --ppo-epochs 5 \
+  --num-minibatches 2 \
+  --target-kl 0.06 \
+  --boundary-overflow-cost 0.4 \
+  --task-completion-bonus "$BONUS" \
+  --freeze-graph-iterations "$FREEZE_ITERS" \
+  --graph-mode learned \
+  --entropy-coef-start "$ENTROPY_START" \
+  --entropy-coef-end "$ENTROPY_END" \
+  --entropy-decay-iterations "$ENTROPY_DECAY" \
+  --eval-every 10 \
+  --eval-episodes 16 \
+  --eval-envs 16 \
+  --swanlab \
+  --swanlab-project MultiTargetTracking \
+  --swanlab-workspace AXia_Boy \
+  --swanlab-mode online \
+  --swanlab-name "$RUN_NAME" \
+  --output-dir "$OUTPUT_DIR" \
+  "${CRITIC_LR_ARG[@]}" \
+  "${extra_safety_args[@]}"
