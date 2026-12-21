@@ -816,6 +816,7 @@ class PPOTrainer:
         safety_pid_kd: float = 2.0,
         safety_pid_ema: float = 0.8,
         safety_lambda_init: float = 1.0,
+        safety_lambda_min: float = 0.0,
         safety_lambda_max: float = 10.0,
         safety_warmup_iterations: int = 0,
         soft_cost_weight: float = 1.0,
@@ -928,6 +929,8 @@ class PPOTrainer:
         if soft_cost_weight < 0.0:
             raise ValueError('soft_cost_weight must be nonnegative.')
         self.soft_cost_weight = float(soft_cost_weight)
+        if float(safety_lambda_min) < 0.0:
+            raise ValueError('safety_lambda_min must be nonnegative.')
         self.safety_pid: Optional[PIDLagrangian] = (
             PIDLagrangian(
                 float(safety_budget),
@@ -936,7 +939,7 @@ class PPOTrainer:
                 kd=safety_pid_kd,
                 ema_alpha=safety_pid_ema,
                 init_lambda=safety_lambda_init,
-                lambda_min=0.0,
+                lambda_min=safety_lambda_min,
                 lambda_max=safety_lambda_max,
                 warmup_iterations=safety_warmup_iterations,
             )

@@ -262,3 +262,31 @@ v4a（`EntityCentricEncoder`）在 250 轮将碰障率 `step_rate` 从 `0.423` �
   1. **消除 `preserved[:, 0:4]` OOD 数值陷阱（已于 2026-12-18 落地）**：[model.py](file:///c:/XIA_SIR/研二资料/matev2/mate/algorithms/model.py) 已将 `self_mlp` 输入裁去 `preserved[:, 0:4]`（仅保留仓库坐标等物理空间特征，而 `is_self` 屏蔽仍继续外部使用），可通过单测验证 `obs[..., 0:3]` 不变性。
   2. **放开推理/回放脚本的 `obs_dim` 静态绑定**：将评估、回放脚本中由 `ckpt['arguments']` 决定的实体数校验改为按目标环境 `(N_c', N_t', N_o')` 实例化 `CommunicationPolicy` 再加载权重。
   3. **跨规模继续微调时重建 `CentralizedCritic.state_encoder`**：Actor 可零样本直接迁移评估；若需在新规模下继续跑 PPO 微调，因 `V_task` 的全局 `state_encoder` 第一层输入维度随 `state_dim(N_c, N_t, N_o)` 变化，须重建并重新热身 Critic 的 `state_encoder`（`V_cost` 若保留局部实体结构则可衔接或轻量微调）。
+---
+
+## 11. 进阶非学习强基线与同底座通信 MARL 扩展基线（2026-12-21 讨论，暂不复现）
+
+### 11.1 当初的问题
+
+当前对照体系中，5×5 纯观测启发式因缺少短时记忆与跨机去重分工（多机扎堆盯同一目标且无效覆盖已完成目标）导致 `net` 偏低（`~732–742`），而 `OMNISCIENT_ORACLE` 依赖全局真值与连续动作，更适合作为物理上界（Upper Bound）而非同等条件竞争基线。需明确后续论文横向对比所需的同等条件强基线清单。
+
+### 11.2 候选方案
+
+1. **进阶非学习强基线（严格同局部观测 + 同 5×5 离散动作）**：
+   - **短时记忆 + 局部去重拍卖 + APF（Tracklet + Local Auction / CBBA + APF）**：单机维护 10–15 步恒速外推轨迹记忆表，机间仅交换可见未完成目标列表做贪心去重分配（跳过已完成目标），动作映射回 5×5 离散网格并叠加 APF 避障；
+   - **离散前瞻 MPC（1–2 步 Lookahead）**：在 $25+25$ 解耦离散动作上做短步运动学前向推演，最大化局部预期跟踪增益减避障势能。
+2. **同底座通信 MARL 基线（共享 `EntityCentricEncoder` + `CentralizedCritic` + `PID-Lagrangian`，仅替换通信模块）**：
+   - **IPPO**（无通信 + 去中心化局部 Critic，对齐 `paper.pdf` 基线 1）；
+   - **MAPPO-NoComm（`zero`）**（剥离 CTDE 与在线通信贡献）；
+   - **CommNet**（全连接均值广播，对齐 `paper.pdf` 基线 2）；
+   - **IC3Net**（单机二值门控广播，只学何时发）与 **TarMAC**（全连接软注意力，无硬剪枝）；
+   - **k-NN / Distance Graph**（按物理距离连最近 $k$ 机，对齐到与 `learned` 相同图密度，验证语义动态建图优于几何邻近建图）；
+   - **Branching-QMIX**（双 25 维分支 Q 头，可选值分解对照）。
+
+### 11.3 为什么当时不做
+
+当前首要矛盾是先打通本方法自身的 `succ_rate` 瓶颈（`v4-harvest-r1` 在 32/64 局上 `succ = 0.543–0.552`，距 `OMNISCIENT_ORACLE` `0.756–0.765` 仍有明显提升空间），此时并行复现大量外部基线会分散算力与研发重心。
+
+### 11.4 什么条件下重启
+
+- 主方法在新物理下完成表征/Critic/训练长度升级并锁定最终 Stage 1 底座后，进入论文 Stage 2 横向主表搭建阶段时，按需逐项启用上述基线。

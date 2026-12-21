@@ -532,6 +532,12 @@ def main() -> None:
     parser.add_argument('--safety-pid-kd', type=float, default=2.0)
     parser.add_argument('--safety-pid-ema', type=float, default=0.8)
     parser.add_argument('--safety-lambda-init', type=float, default=1.0)
+    parser.add_argument(
+        '--safety-lambda-min',
+        type=float,
+        default=0.0,
+        help='lower floor on PID-Lagrangian safety multiplier lambda',
+    )
     parser.add_argument('--safety-lambda-max', type=float, default=10.0)
     parser.add_argument('--safety-warmup-iterations', type=int, default=0)
     parser.add_argument('--soft-cost-weight', type=float, default=1.0)
@@ -589,8 +595,10 @@ def main() -> None:
         parser.error('target-kl must be positive when set.')
     if args.safety_budget is not None and not 0.0 <= args.safety_budget <= 1.0:
         parser.error('safety-budget must be in [0, 1].')
-    if min(args.safety_pid_kp, args.safety_pid_ki, args.safety_pid_kd, args.safety_lambda_init, args.safety_lambda_max, args.soft_cost_weight) < 0:
+    if min(args.safety_pid_kp, args.safety_pid_ki, args.safety_pid_kd, args.safety_lambda_init, args.safety_lambda_min, args.safety_lambda_max, args.soft_cost_weight) < 0:
         parser.error('PID safety parameters and soft-cost-weight must be nonnegative.')
+    if args.safety_lambda_min > args.safety_lambda_max:
+        parser.error('safety-lambda-min must be <= safety-lambda-max.')
     if not 0.0 <= args.safety_pid_ema < 1.0:
         parser.error('safety-pid-ema must be in [0, 1).')
     if args.safety_warmup_iterations < 0:
@@ -675,6 +683,7 @@ def main() -> None:
         safety_pid_kd=args.safety_pid_kd,
         safety_pid_ema=args.safety_pid_ema,
         safety_lambda_init=args.safety_lambda_init,
+        safety_lambda_min=args.safety_lambda_min,
         safety_lambda_max=args.safety_lambda_max,
         safety_warmup_iterations=args.safety_warmup_iterations,
         soft_cost_weight=args.soft_cost_weight,

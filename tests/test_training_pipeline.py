@@ -980,8 +980,10 @@ class SplitHeadTests(unittest.TestCase):
         )
         trainer = PPOTrainer(
             policy, env, ppo_epochs=2, num_minibatches=2,
-            safety_budget=0.05, safety_lambda_init=1.5, soft_cost_weight=0.5,
+            safety_budget=0.05, safety_lambda_init=1.5, safety_lambda_min=0.3,
+            safety_lambda_max=5.0, soft_cost_weight=0.5,
         )
+        self.assertAlmostEqual(trainer.safety_pid.lambda_min, 0.3, places=6)
         rollout = trainer.collect_rollout(steps=4)
         self.assertTrue(
             torch.allclose(rollout.hard_costs + rollout.soft_costs, rollout.safety_costs, atol=1e-6)
@@ -997,6 +999,11 @@ class SplitHeadTests(unittest.TestCase):
         self.assertAlmostEqual(stats['safety_budget'], 0.05, places=6)
         # Hard cost must contain only collision impacts (hit_cost); boundary_overflow lives in soft_cost.
         self.assertTrue(torch.allclose(rollout.hard_costs, rollout.hit_costs, atol=1e-6))
+        # Repeated zero-cost updates must floor both value and integral at safety_lambda_min=0.3.
+        for _ in range(200):
+            trainer.safety_pid.update(0.0)
+        self.assertAlmostEqual(trainer.safety_pid.value, 0.3, places=6)
+        self.assertAlmostEqual(trainer.safety_pid.integral, 0.3, places=6)
 
     def test_camera_safety_sense_range_and_unified_teammate_collision_encoder(self) -> None:
         config = load_config('MATE-4v8-9-mobile.yaml', max_episode_steps=4)
