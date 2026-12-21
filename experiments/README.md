@@ -12,6 +12,7 @@
 3. **评估对齐**：正式训练默认 `--eval-every 10 --eval-episodes 16 --eval-envs 16`（1 批并行即完成 16 局完整评估，无尾批浪费）。
 4. **v4 统一基线超参（`v4_harvest_full`：Entity Attention + $\Psi/\Psi_m$ + 进度二次收割奖励 + 双约束 PID-Lagrangian CMDP，`1200 iter`）**：
    - `--encoder-type entity`（按 `self / target / obstacle / teammate` 语义分组的 Masked Cross-Attention + `null_token` + 最近障碍显式 `min_gap`；`self_mlp` 已裁去 `preserved[:, 0:4]`）
+   - `--hidden-dim 256 --critic-task-hidden-dim 256 --critic-cost-hidden-dim 128`（Actor GRU/消息维度扩至 256；`CentralizedCritic` 的 `V_task` 升级为 2 层 256 维 MLP + 256 维 `task_gru`，`V_cost` 保持 128 维）
    - `--tracking-base-reward 0.8 --tracking-progress-reward 0.8 --task-completion-bonus 15.0` + 观测 `_target_states_public` 补齐 `consecutive_tracked_steps / checking_step_threshold`
    - 严格代价拆解 + PID-Lagrangian 安全约束：`--safety-budget 0.05 --safety-pid-kp 2.0 --safety-pid-ki 0.2 --safety-pid-kd 2.0 --safety-pid-ema 0.8 --safety-lambda-init 1.0 --safety-lambda-max 8.0 --safety-warmup-iterations 30`
    - 轻柔可退火势场引导：`--collision-stick-cost 0.25 --clearance-safe-margin 50.0 --clearance-cost-weight 0.10 --clearance-cost-weight-end 0.02 --clearance-decay-iterations 800 --soft-cost-weight 1.0 --boundary-overflow-cost 0.8`

@@ -806,6 +806,9 @@ class PPOTrainer:
         num_minibatches: int = 1,
         critic: Optional[CentralizedCritic] = None,
         critic_lr: Optional[float] = None,
+        critic_task_hidden_dim: int = 256,
+        critic_cost_hidden_dim: int = 128,
+        critic_task_mlp_layers: int = 2,
         value_normalization: bool = True,
         safety_budget: Optional[float] = None,
         safety_pid_kp: float = 2.0,
@@ -903,7 +906,13 @@ class PPOTrainer:
             state_dim = getattr(env, 'state_dim', None)
             observation_dim = getattr(env, 'observation_dim', None)
             if state_dim is not None and observation_dim is not None:
-                critic = CentralizedCritic(int(state_dim), int(observation_dim))
+                critic = CentralizedCritic(
+                    int(state_dim),
+                    int(observation_dim),
+                    hidden_dim=critic_cost_hidden_dim,
+                    task_hidden_dim=critic_task_hidden_dim,
+                    task_mlp_layers=critic_task_mlp_layers,
+                )
         if critic is not None:
             critic = critic.to(next(policy.parameters()).device)
         self.critic = critic

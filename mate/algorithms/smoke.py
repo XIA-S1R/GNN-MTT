@@ -20,7 +20,7 @@ def run_smoke(
     )
     policy = CommunicationPolicy(
         env.observation_dim,
-        hidden_dim=128,
+        hidden_dim=256,
         gat_dim=256,
         action_dim=25,
         entity_layout=(env.num_cameras, env.env.num_targets, env.env.num_obstacles),

@@ -971,31 +971,46 @@ class CentralizedCritic(nn.Module):
         observation_dim: int,
         *,
         hidden_dim: int = 128,
+        task_hidden_dim: Optional[int] = None,
+        task_mlp_layers: int = 2,
     ):
         super().__init__()
         if state_dim <= 0 or observation_dim <= 0 or hidden_dim <= 0:
             raise ValueError('Critic dimensions must be positive.')
+        if task_mlp_layers < 1:
+            raise ValueError('task_mlp_layers must be at least 1.')
+        if task_hidden_dim is not None and task_hidden_dim <= 0:
+            raise ValueError('task_hidden_dim must be positive when set.')
         self.state_dim = int(state_dim)
         self.observation_dim = int(observation_dim)
-        self.hidden_dim = int(hidden_dim)
+        self.cost_hidden_dim = int(hidden_dim)
+        self.hidden_dim = self.cost_hidden_dim
+        self.task_hidden_dim = (
+            self.cost_hidden_dim if task_hidden_dim is None else int(task_hidden_dim)
+        )
+        self.task_mlp_layers = int(task_mlp_layers)
 
         # LayerNorm first: the state pipeline already maps bounded columns to [-1, 1], but
         # counts and goal bits pass through unscaled, and this keeps their magnitude in check.
-        self.state_encoder = nn.Sequential(
+        state_layers: list[nn.Module] = [
             nn.LayerNorm(self.state_dim),
-            nn.Linear(self.state_dim, self.hidden_dim),
+            nn.Linear(self.state_dim, self.task_hidden_dim),
             nn.ReLU(),
-        )
-        self.task_gru = nn.GRU(self.hidden_dim, self.hidden_dim)
-        self.task_head = nn.Linear(self.hidden_dim, 1)
+        ]
+        for _ in range(self.task_mlp_layers - 1):
+            state_layers.append(nn.Linear(self.task_hidden_dim, self.task_hidden_dim))
+            state_layers.append(nn.ReLU())
+        self.state_encoder = nn.Sequential(*state_layers)
+        self.task_gru = nn.GRU(self.task_hidden_dim, self.task_hidden_dim)
+        self.task_head = nn.Linear(self.task_hidden_dim, 1)
 
         self.observation_encoder = nn.Sequential(
             nn.LayerNorm(self.observation_dim),
-            nn.Linear(self.observation_dim, self.hidden_dim),
+            nn.Linear(self.observation_dim, self.cost_hidden_dim),
             nn.ReLU(),
         )
-        self.cost_gru = nn.GRU(self.hidden_dim, self.hidden_dim)
-        self.cost_head = nn.Linear(self.hidden_dim, 1)
+        self.cost_gru = nn.GRU(self.cost_hidden_dim, self.cost_hidden_dim)
+        self.cost_head = nn.Linear(self.cost_hidden_dim, 1)
 
     def initial_hidden(
         self, batch_size: int, agents: int, *, device=None, dtype=None
@@ -1004,8 +1019,8 @@ class CentralizedCritic(nn.Module):
         device = parameter.device if device is None else device
         dtype = parameter.dtype if dtype is None else dtype
         return CriticHidden(
-            task=torch.zeros(batch_size, self.hidden_dim, device=device, dtype=dtype),
-            cost=torch.zeros(batch_size, agents, self.hidden_dim, device=device, dtype=dtype),
+            task=torch.zeros(batch_size, self.task_hidden_dim, device=device, dtype=dtype),
+            cost=torch.zeros(batch_size, agents, self.cost_hidden_dim, device=device, dtype=dtype),
         )
 
     @staticmethod
@@ -1054,12 +1069,12 @@ class CentralizedCritic(nn.Module):
             hidden.task.unsqueeze(0),
         )
         task_hidden = task_next.squeeze(0)
-        cost_input = self.observation_encoder(observation).reshape(1, batch * agents, self.hidden_dim)
+        cost_input = self.observation_encoder(observation).reshape(1, batch * agents, self.cost_hidden_dim)
         _, cost_next = self.cost_gru(
             cost_input,
-            hidden.cost.reshape(1, batch * agents, self.hidden_dim),
+            hidden.cost.reshape(1, batch * agents, self.cost_hidden_dim),
         )
-        cost_hidden = cost_next.squeeze(0).view(batch, agents, self.hidden_dim)
+        cost_hidden = cost_next.squeeze(0).view(batch, agents, self.cost_hidden_dim)
 
         task_value = self.task_head(task_hidden).unsqueeze(1).expand(-1, agents, -1)
         cost_value = self.cost_head(cost_hidden)
@@ -1106,14 +1121,14 @@ class CentralizedCritic(nn.Module):
             hidden = self.initial_hidden(batch, agents, device=states.device, dtype=states.dtype)
         else:
             hidden = initial_hidden
-            if tuple(hidden.task.shape) != (batch, self.hidden_dim):
+            if tuple(hidden.task.shape) != (batch, self.task_hidden_dim):
                 raise ValueError(
-                    f'initial task hidden must have shape {(batch, self.hidden_dim)}, '
+                    f'initial task hidden must have shape {(batch, self.task_hidden_dim)}, '
                     f'got {tuple(hidden.task.shape)}.'
                 )
-            if tuple(hidden.cost.shape) != (batch, agents, self.hidden_dim):
+            if tuple(hidden.cost.shape) != (batch, agents, self.cost_hidden_dim):
                 raise ValueError(
-                    f'initial cost hidden must have shape {(batch, agents, self.hidden_dim)}, '
+                    f'initial cost hidden must have shape {(batch, agents, self.cost_hidden_dim)}, '
                     f'got {tuple(hidden.cost.shape)}.'
                 )
 
@@ -1130,7 +1145,7 @@ class CentralizedCritic(nn.Module):
 
         encoded_states = self.state_encoder(states)
         encoded_observations = self.observation_encoder(observations)
-        flat_obs = encoded_observations.reshape(steps, batch * agents, self.hidden_dim)
+        flat_obs = encoded_observations.reshape(steps, batch * agents, self.cost_hidden_dim)
 
         task_seq = _run_gru_sequence(
             self.task_gru,
@@ -1145,7 +1160,7 @@ class CentralizedCritic(nn.Module):
             hidden.cost,
             batch=batch,
             step_resets=step_resets,
-        ).view(steps, batch, agents, self.hidden_dim)
+        ).view(steps, batch, agents, self.cost_hidden_dim)
 
         task_value = self.task_head(task_seq).unsqueeze(2).expand(-1, -1, agents, -1)
         cost_value = self.cost_head(cost_seq)

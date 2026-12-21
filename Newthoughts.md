@@ -30,7 +30,7 @@
 |---|---|---|---|
 | **任务奖励 vs 安全代价** | 团队标量广播（四机相同）；曾用 `-0.5/step` 密集碰撞惩罚与 `-0.1/step` 越界惩罚 | **混合口径**：任务跟踪奖励 `task_rewards`（含每步反重复覆盖项与 `TASK_COMPLETION_BONUS = 3.0` 达标完成脉冲）仍团队共享；安全代价 `agent_safety_cost` **逐机独立扣除**（`reward = task_rewards - safety_costs`），绕过 `AuxiliaryCameraRewards` 的团队平均 | `mate/env.py`、`mate/multicamera.py` |
 | **安全代价构成** | 单一密集步惩罚 | 拆为五项：`COLLISION_HIT_COST = 0.5`（首次接触事件脉冲）、`COLLISION_STICK_COST`（默认 `0.05`，v3 实验基准 `0.30`；持续贴障代价）、`CLEARANCE_COST_WEIGHT`（默认 `0.15`，基准 `0.20`）与 `CLEARANCE_SAFE_MARGIN`（默认 `40.0`，基准 `80.0`）内的 $C^1$ 有界二次障碍/友机势能场、`BOUNDARY_OVERFLOW_COST = 0.1`（按越界溢出比例计费；基准 `0.4`）、`BOUNDARY_CLEARANCE_WEIGHT = 0.15`（`BOUNDARY_SAFE_MARGIN = 60.0` 内的 $C^1$ 有界二次边界距离势能场，计入 `agent_boundary_cost`） | `mate/env.py`、`mate/algorithms/train.py` |
-| **Critic 结构** | 论文结构图暗示 centralized critic；原伪代码为单输出 `V(m_t)` | **正统 CTDE 独立双分支 `CentralizedCritic`**：与纯 Actor `CommunicationPolicy` 零参数共享，双优化器独立反传与裁剪；`V_task` 接归一化全局 `StatePipeline(env.state())` + `task_gru`（团队广播），`V_cost` 接局部 `obs_i` + `cost_gru`（逐机输出），支持 `evaluate_sequence` 批处理加速 | `mate/algorithms/model.py`、`mate/algorithms/ppo.py`、`mate/constants.py`、`mate/wrappers.py` |
+| **Critic 结构** | 论文结构图暗示 centralized critic；原伪代码为单输出 `V(m_t)` | **正统 CTDE 独立非对称双分支 `CentralizedCritic`**：与纯 Actor `CommunicationPolicy` 零参数共享，双优化器独立反传与裁剪；`V_task` 接归一化全局 `StatePipeline(env.state())` → **2 层 256 维 MLP** + **256 维 `task_gru`**（`--critic-task-hidden-dim 256`，团队广播），`V_cost` 保持局部 `obs_i` → 单层 128 维 + 128 维 `cost_gru`（`--critic-cost-hidden-dim 128`，逐机输出），支持 `evaluate_sequence` 批处理加速 | `mate/algorithms/model.py`、`mate/algorithms/ppo.py`、`mate/constants.py`、`mate/wrappers.py` |
 | **Actor 优势归因** | 单一联合优势驱动单头/联合头 | **分头归因**：`policy_head`（云台）仅使用标准化后的 `adv_cam = norm(A_task)`；`movement_head`（移动）使用先相减再标准化的 `adv_mov = norm(A_task - beta_cost * A_cost)` | `mate/algorithms/ppo.py` |
 
 ### 为什么这么改？
@@ -51,7 +51,7 @@
 | **建图前置编码器（`FullGraphAttention`）** | 无残差单头全连接 GATv1（`LeakyReLU(a_l^T W h_i + a_r^T W h_j)`） | 升级为 **GATv2 动态注意力 + 自状态残差 `self.skip`**：先 `left + right` 再过 `LeakyReLU` 并点乘 `attention` 向量，输出 `F.elu(aggregated) + self.skip(hidden)` | `mate/algorithms/model.py` |
 | **邻接矩阵自环** | 建图后强制加上单位阵对角线 `g_ii = 1` | **严格非对角矩阵**（`g_ii = 0`，无自环），`GraphScheduler` 仅预测 12 条有向跨机边 | `mate/algorithms/model.py` |
 | **MaskedSelfAttention** | `softmax(scores) * graph / normalizer.clamp_min(1e-8)`（掩码后二次重归一化） | 先对角填 `-inf` 做 `softmax`，再直接 `soft_weights * graph`（**不做二次归一化**） | `mate/algorithms/model.py` |
-| **决策头输入特征** | 仅输入聚合结果 `m_t`（128 维） | 拼接自身状态与邻居消息 **`[h_i, x_i]`**（256 维），`h_i` 为自身 GRU 隐状态，`x_i` 为纯邻居消息 | `mate/algorithms/model.py` |
+| **决策头输入特征** | 仅输入聚合结果 `m_t`（128 维） | 拼接自身状态与邻居消息 **`[h_i, x_i]`**（默认 `--hidden-dim 256` 下为 **512 维**；旧 128 维配置为 256 维），`h_i` 为自身 GRU 隐状态，`x_i` 为纯邻居消息 | `mate/algorithms/model.py` |
 
 ### 为什么这么改？
 1. **消除孤立节点梯度爆炸与单邻居梯度消失**：旧版 `gated / normalizer.clamp_min(1e-8)` 在某架无人机全断边时，会把 `d m_i / d g_ij` 放大到 `~1e8`；而用 `where` 遮罩又会彻底杀死断边梯度导致边再也学不回来；二次归一化还会把单邻居权重强行拉成常数 `1`，消掉 `query/key` 梯度。去掉自环并直接做 `soft_weights * graph` 后（对齐 G2ANet Eq. 9），孤立节点输出精确为 `0`，且任何拓扑下边梯度都有界非零。
@@ -141,3 +141,7 @@
    - **干净热启动微调开关 `--init-weights`**：区别于 `--resume` 会继承旧 `iteration` / `entropy_schedule_step` / `task_value_norm` 与 `best_eval_return`，`--init-weights` 仅加载 Actor 权重，让 Critic、双路 `ValueNorm`、学习率与探索熵从第 0 轮按新奖励尺度重新标定（配置于 `STAGE1_PHASE=v4_harvest_ft`）。
 6. **`EntityCentricEncoder` 剥离绝对实体计数与自机编号（2026-12-18）**（[model.py](file:///c:/XIA_SIR/研二资料/matev2/mate/algorithms/model.py)）：
    - 将 `self_mlp` 输入裁去 `preserved[:, 0:4]`（`[num_c, num_t, num_o, self_idx]`，`self_dim` 由 `23` 降为 `19`），仅保留相对仓库等几何特征与 `camera_private`；`preserved[:, 3]` 仅在外部用于 `is_self` 遮罩计算，消除跨规模 OOD 常数偏置。
+7. **非对称扩容 `CentralizedCritic`（`V_task`）与 Actor GRU / 通信带宽（2026-12-21）**（[model.py](file:///c:/XIA_SIR/研二资料/matev2/mate/algorithms/model.py)、[ppo.py](file:///c:/XIA_SIR/研二资料/matev2/mate/algorithms/ppo.py)、[train.py](file:///c:/XIA_SIR/研二资料/matev2/mate/algorithms/train.py)、[smoke.py](file:///c:/XIA_SIR/研二资料/matev2/mate/algorithms/smoke.py)、[replay_deterministic_eval.py](file:///c:/XIA_SIR/研二资料/matev2/analysis/replay_deterministic_eval.py)）：
+   - **`CentralizedCritic` `V_task` 扩容**：`state_encoder` 由单层 `128` 升级为 **2 层 `256` 维 MLP**（`LayerNorm -> Linear(256) -> ReLU -> Linear(256) -> ReLU`），`task_gru` 扩至 **`256` 维**（`--critic-task-hidden-dim 256`），提升长时程收割与跨机进度接力的价值估计与信用分配精度；`V_cost` 保持 `128` 维（`--critic-cost-hidden-dim 128`），避免在已达 `EV_cost = 0.97+` 的局部安全分支上引入无谓过拟合。参数量：`V_task` `126,369 → 514,721`（`V_cost` 维持 `117,919`），Critic 总量 `244,288 → 632,640`（`2.59×`）。
+   - **Actor `GRU` 与消息通道扩容**：新增 `--hidden-dim`（默认由 `128` 升至 **`256`**），同步拓宽 `EntityCentricEncoder.fusion (288→256)`、`nn.GRU (256→256)`、`FullGraphAttention` 输入端、`MaskedSelfAttention (256→256)` 通信消息带宽以及双输出头输入 `[h_i, x_i] (512→25)`，在不增加手工特征的前提下为“目标短时记忆 + 跨机进度接力”提供更大隐空间容量；Actor 参数量 `563,802 → 1,187,802`（`2.11×`）。
+   - **向后兼容**：`analysis/replay_deterministic_eval.py` 自动从 checkpoint 的 `gru.weight_hh_l0` 与 `gat.proj_value.weight` 推断 `hidden_dim` / `gat_dim`，确保旧 128 维权重仍可直接回放加载；`experiments/stage1_v3_base.sh` 中的历史 `v4_harvest_ft` 分支显式保留 `HIDDEN_DIM=128`。

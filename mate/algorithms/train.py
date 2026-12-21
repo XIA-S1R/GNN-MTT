@@ -504,6 +504,24 @@ def main() -> None:
         help='observation encoder architecture: permutation-invariant masked cross-attention or flat 2-layer MLP',
     )
     parser.add_argument(
+        '--hidden-dim',
+        type=int,
+        default=256,
+        help='Actor GRU hidden dimension and communication message dimension',
+    )
+    parser.add_argument(
+        '--critic-task-hidden-dim',
+        type=int,
+        default=256,
+        help='CentralizedCritic V_task 2-layer MLP and task_gru hidden dimension',
+    )
+    parser.add_argument(
+        '--critic-cost-hidden-dim',
+        type=int,
+        default=128,
+        help='CentralizedCritic V_cost encoder and cost_gru hidden dimension',
+    )
+    parser.add_argument(
         '--safety-budget',
         type=float,
         default=None,
@@ -547,6 +565,8 @@ def main() -> None:
 
     if min(args.num_envs, args.steps, args.iterations, args.ppo_epochs) <= 0:
         parser.error('num-envs, steps, iterations, and ppo-epochs must be positive.')
+    if min(args.hidden_dim, args.critic_task_hidden_dim, args.critic_cost_hidden_dim) <= 0:
+        parser.error('hidden-dim, critic-task-hidden-dim, and critic-cost-hidden-dim must be positive.')
     if args.eval_every < 0 or args.eval_episodes <= 0 or args.eval_envs <= 0:
         parser.error('eval-every must be nonnegative; eval-episodes and eval-envs must be positive.')
     if args.comm_budget is not None and not 0.0 <= args.comm_budget <= 1.0:
@@ -624,7 +644,7 @@ def main() -> None:
     )
     policy = CommunicationPolicy(
         env.observation_dim,
-        hidden_dim=128,
+        hidden_dim=args.hidden_dim,
         gat_dim=256,
         action_dim=25,
         entity_layout=entity_layout,
@@ -646,6 +666,8 @@ def main() -> None:
         comm_lambda_max=args.comm_lambda_max,
         comm_warmup_iterations=args.comm_warmup_iterations,
         critic_lr=args.critic_lr,
+        critic_task_hidden_dim=args.critic_task_hidden_dim,
+        critic_cost_hidden_dim=args.critic_cost_hidden_dim,
         value_normalization=not args.no_value_normalization,
         safety_budget=args.safety_budget,
         safety_pid_kp=args.safety_pid_kp,

@@ -74,8 +74,24 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
         if encoder_type == "entity"
         else None
     )
-    policy = CommunicationPolicy(env.observation_dim, entity_layout=entity_layout).to(device)
-    policy.load_state_dict(checkpoint["policy"])
+    policy_state = checkpoint["policy"]
+    hidden_dim = (
+        int(policy_state["gru.weight_hh_l0"].shape[1])
+        if "gru.weight_hh_l0" in policy_state
+        else int(run_args.get("hidden_dim", 128))
+    )
+    gat_dim = (
+        int(policy_state["gat.proj_value.weight"].shape[0])
+        if "gat.proj_value.weight" in policy_state
+        else int(run_args.get("gat_dim", 256))
+    )
+    policy = CommunicationPolicy(
+        env.observation_dim,
+        hidden_dim=hidden_dim,
+        gat_dim=gat_dim,
+        entity_layout=entity_layout,
+    ).to(device)
+    policy.load_state_dict(policy_state)
     graph_mode = run_args.get("graph_mode", "learned")
     policy.scheduler.force_zero_graph = graph_mode == "zero"
     policy.scheduler.freeze_full_graph = graph_mode == "full"

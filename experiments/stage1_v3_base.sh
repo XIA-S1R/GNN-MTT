@@ -103,6 +103,7 @@ case "$PHASE" in
     ITERS="${ITERS:-250}"
     RUN_NAME="v4-harvest-ft-${RUN_TAG}-${ITERS}iter-seed${SEED}"
     INIT_CKPT="${INIT_CKPT:-runs/v4-stage1-pid-r1-1200iter-seed0/checkpoint_best.pt}"
+    HIDDEN_DIM=128
     LR_START=6e-4
     LR_END=2e-4
     CRITIC_LR=1.5e-3
@@ -163,6 +164,9 @@ case "$PHASE" in
 esac
 
 OUTPUT_DIR="runs/${RUN_NAME}"
+HIDDEN_DIM="${HIDDEN_DIM:-256}"
+CRITIC_TASK_HIDDEN_DIM="${CRITIC_TASK_HIDDEN_DIM:-256}"
+CRITIC_COST_HIDDEN_DIM="${CRITIC_COST_HIDDEN_DIM:-128}"
 LR_START="${LR_START:-2e-3}"
 LR_END="${LR_END:-4e-4}"
 CRITIC_LR_ARG=()
@@ -183,6 +187,9 @@ exec "$PYTHON_BIN" -u -m mate.algorithms.train \
   --device cuda \
   --seed "$SEED" \
   --encoder-type entity \
+  --hidden-dim "$HIDDEN_DIM" \
+  --critic-task-hidden-dim "$CRITIC_TASK_HIDDEN_DIM" \
+  --critic-cost-hidden-dim "$CRITIC_COST_HIDDEN_DIM" \
   --learning-rate "$LR_START" \
   --lr-end "$LR_END" \
   --lr-decay-iterations "$ITERS" \

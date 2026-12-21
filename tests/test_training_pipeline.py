@@ -1027,6 +1027,84 @@ class SplitHeadTests(unittest.TestCase):
         out = policy_no_obs(obs_no_obs)
         self.assertTrue(torch.isfinite(out.logits).all())
 
+    def test_asymmetric_wide_critic_sequence_parity_and_gradient_isolation(self) -> None:
+        torch.manual_seed(29)
+        critic = CentralizedCritic(
+            state_dim=32,
+            observation_dim=16,
+            hidden_dim=16,
+            task_hidden_dim=32,
+            task_mlp_layers=2,
+        )
+        linear_layers = [m for m in critic.state_encoder if isinstance(m, torch.nn.Linear)]
+        self.assertEqual(len(linear_layers), 2)
+        self.assertEqual(critic.task_gru.hidden_size, 32)
+        self.assertEqual(critic.cost_gru.hidden_size, 16)
+
+        steps, batch, agents = 5, 3, 4
+        init_h = critic.initial_hidden(batch, agents)
+        self.assertEqual(tuple(init_h.task.shape), (batch, 32))
+        self.assertEqual(tuple(init_h.cost.shape), (batch, agents, 16))
+
+        states = torch.randn(steps, batch, 32)
+        observations = torch.randn(steps, batch, agents, 16)
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[1, 0] = True
+        dones[3, 2] = True
+
+        # Step-by-step reference
+        hidden = init_h
+        prev_done = torch.zeros(batch, dtype=torch.bool)
+        step_values = []
+        for t in range(steps):
+            out = critic(states[t], observations[t], hidden, reset_mask=prev_done)
+            step_values.append(out.value)
+            hidden = out.next_hidden
+            prev_done = dones[t]
+        ref_values = torch.stack(step_values)
+        critic.zero_grad(set_to_none=True)
+        ref_values.pow(2).mean().backward()
+        ref_grads = [p.grad.detach().clone() for p in critic.parameters()]
+
+        # Sequence path parity
+        seq_out = critic.evaluate_sequence(states, observations, initial_hidden=init_h, dones=dones)
+        self.assertTrue(torch.allclose(seq_out.value, ref_values, atol=1e-5, rtol=1e-5))
+        critic.zero_grad(set_to_none=True)
+        seq_out.value.pow(2).mean().backward()
+        for param, ref_grad in zip(critic.parameters(), ref_grads):
+            self.assertTrue(torch.allclose(param.grad, ref_grad, atol=1e-5, rtol=1e-5))
+
+        # Task/cost branch gradient isolation
+        critic.zero_grad(set_to_none=True)
+        critic.evaluate_sequence(states, observations, dones=dones).value[..., 0].sum().backward()
+        self.assertGreater(float(critic.task_head.weight.grad.abs().sum()), 0.0)
+        self.assertEqual(float(critic.cost_head.weight.grad.abs().sum()), 0.0)
+
+    def test_wide_256_actor_and_critic_end_to_end_update(self) -> None:
+        torch.manual_seed(31)
+        config = load_config('MATE-4v8-9-mobile.yaml', max_episode_steps=8)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=7)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        policy = CommunicationPolicy(
+            env.observation_dim, hidden_dim=256, gat_dim=256, action_dim=25, entity_layout=layout
+        )
+        trainer = PPOTrainer(
+            policy,
+            env,
+            ppo_epochs=1,
+            num_minibatches=1,
+            critic_task_hidden_dim=256,
+            critic_cost_hidden_dim=128,
+            critic_task_mlp_layers=2,
+        )
+        self.assertEqual(policy.gru.hidden_size, 256)
+        self.assertEqual(policy.policy_head.in_features, 512)
+        self.assertEqual(trainer.critic.task_gru.hidden_size, 256)
+        self.assertEqual(trainer.critic.cost_gru.hidden_size, 128)
+        stats = trainer.train_iteration(4)
+        for key, value in stats.items():
+            self.assertTrue(torch.isfinite(torch.tensor(float(value))), f'Non-finite metric {key}={value}')
+
 
 if __name__ == '__main__':
     unittest.main()

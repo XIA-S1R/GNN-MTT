@@ -34,6 +34,9 @@ for mode in "${MODES[@]}"; do
       --device cuda \
       --seed "$seed" \
       --encoder-type entity \
+      --hidden-dim 256 \
+      --critic-task-hidden-dim 256 \
+      --critic-cost-hidden-dim 128 \
       --learning-rate 2e-3 \
       --lr-end 4e-4 \
       --lr-decay-iterations "$ITERS" \
