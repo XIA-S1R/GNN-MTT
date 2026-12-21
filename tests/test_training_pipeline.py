@@ -887,6 +887,16 @@ class SplitHeadTests(unittest.TestCase):
             enc_b = policy.observation_encoder(obs_perm)
         self.assertTrue(torch.allclose(enc_a, enc_b, atol=1e-5, rtol=1e-5))
 
+        # 2b) Changing entity counts obs[..., 0:3] must not alter EntityCentricEncoder output
+        # (self_idx at obs[..., 3] stays intact for teammate self-slot masking).
+        obs_counts = obs_vis.clone()
+        obs_counts[..., 0] = 16.0
+        obs_counts[..., 1] = 24.0
+        obs_counts[..., 2] = 18.0
+        with torch.no_grad():
+            enc_counts = policy.observation_encoder(obs_counts)
+        self.assertTrue(torch.allclose(enc_a, enc_counts, atol=1e-6, rtol=1e-6))
+
         # 3) Step-by-step vs evaluate_actions_sequence parity with mid-rollout dones.
         steps, batch, agents = 5, 2, 4
         obs_seq = obs_vis.unsqueeze(0).expand(steps, -1, -1, -1).clone()

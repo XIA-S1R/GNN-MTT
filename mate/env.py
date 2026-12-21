@@ -27,6 +27,8 @@ StepResult = Tuple[
 
 ABNORMAL_DELIVERY_PENALTY = -10.0
 TASK_COMPLETION_BONUS = 3.0
+TRACKING_BASE_REWARD = 1.0
+TRACKING_PROGRESS_REWARD = 0.0
 # Per-agent safety costs (never averaged across the team before the policy sees them).
 # Collisions no longer terminate the episode, so the *event* pulse has to be small
 # relative to the per-step task reward (~2 per step for 4 cameras); otherwise
@@ -81,6 +83,8 @@ class TorchMultiAgentTracking:
         boundary_clearance_weight: Optional[float] = None,
         boundary_safe_margin: Optional[float] = None,
         task_completion_bonus: Optional[float] = None,
+        tracking_base_reward: Optional[float] = None,
+        tracking_progress_reward: Optional[float] = None,
         compute_target_obs: bool = True,
         **kwargs,
     ) -> None:
@@ -127,6 +131,16 @@ class TorchMultiAgentTracking:
         self.task_completion_bonus = _nonnegative(
             TASK_COMPLETION_BONUS if task_completion_bonus is None else task_completion_bonus,
             'task_completion_bonus',
+        )
+        self.tracking_base_reward = _nonnegative(
+            TRACKING_BASE_REWARD if tracking_base_reward is None else tracking_base_reward,
+            'tracking_base_reward',
+        )
+        self.tracking_progress_reward = _nonnegative(
+            TRACKING_PROGRESS_REWARD
+            if tracking_progress_reward is None
+            else tracking_progress_reward,
+            'tracking_progress_reward',
         )
 
         cfg = self.config
@@ -944,9 +958,17 @@ class TorchMultiAgentTracking:
         self.current_tracked_steps += increment
 
         num_covering = self.camera_target_view_mask.sum(dim=1).to(self.dtype)
+        if self.tracking_progress_reward > 0.0:
+            progress_ratio = (
+                self.consecutive_tracked_steps.to(self.dtype)
+                / max(float(self.checking_step_threshold), 1.0)
+            ).clamp(0.0, 1.0)
+            step_weight = self.tracking_base_reward + self.tracking_progress_reward * progress_ratio.square()
+        else:
+            step_weight = self.tracking_base_reward
         decay = torch.where(
             tracked_active_task,
-            torch.exp(-TRACKING_DECAY_COEF * (num_covering - 1.0)),
+            step_weight * torch.exp(-TRACKING_DECAY_COEF * (num_covering - 1.0)),
             self._zero_scalar,
         )
         camera_rewards = decay.sum(dim=-1)

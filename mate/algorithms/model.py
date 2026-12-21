@@ -389,7 +389,7 @@ class EntityCentricEncoder(nn.Module):
         self._slices = consts.camera_observation_indices(
             self.num_cameras, self.num_targets, self.num_obstacles
         )
-        self_dim = consts.PRESERVED_DIM + consts.CAMERA_STATE_DIM_PRIVATE
+        self_dim = (consts.PRESERVED_DIM - 4) + consts.CAMERA_STATE_DIM_PRIVATE
         self.self_mlp = nn.Sequential(
             nn.LayerNorm(self_dim),
             nn.Linear(self_dim, self.embed_dim),
@@ -459,7 +459,7 @@ class EntityCentricEncoder(nn.Module):
 
         preserved = x[:, s0:s1]
         camera_private = x[:, s1:s2]
-        self_emb = self.self_mlp(torch.cat((preserved, camera_private), dim=-1))
+        self_emb = self.self_mlp(torch.cat((preserved[:, 4:], camera_private), dim=-1))
 
         if self.num_targets > 0:
             target_raw = x[:, s2:s3].view(batch, self.num_targets, consts.TARGET_STATE_DIM_PUBLIC + 1)
