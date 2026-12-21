@@ -323,6 +323,32 @@ class SweptCollisionTests(unittest.TestCase):
         self.assertFalse(bool(result['collision'][0]))
         self.assertTrue(torch.allclose(self.env.camera_location[0, 0], torch.tensor([20.0, 0.0])))
 
+    def test_target_passes_under_camera_without_obstruction(self) -> None:
+        positions = self.positions()
+        positions[0, 0] = torch.tensor([0.0, 0.0])
+        set_camera_positions(self.env, positions)
+        self.env.obstacle_location.fill_(5000.0)
+        self.env.obstacle_radius.zero_()
+        self.env.obstacle_location[0, 0] = torch.tensor([0.0, 200.0])
+        self.env.obstacle_radius[0, 0] = 40.0
+
+        self.env.target_location[0, 0] = torch.tensor([-50.0, 0.0])
+        self.env.target_location[0, 1] = torch.tensor([10.0, 0.0])
+        self.env.target_location[0, 2] = torch.tensor([-50.0, 200.0])
+
+        camera_action = torch.zeros(1, self.env.num_cameras, 4)
+        target_action = torch.zeros(1, self.env.num_targets, 2)
+        target_action[0, 0] = torch.tensor([20.0, 0.0])
+        target_action[0, 1] = torch.tensor([20.0, 0.0])
+        target_action[0, 2] = torch.tensor([20.0, 0.0])
+
+        self.env._simulate(camera_action, target_action)
+        # Approaching target and target inside camera_radius both move straight under the UAV.
+        self.assertTrue(torch.allclose(self.env.target_location[0, 0], torch.tensor([-30.0, 0.0])))
+        self.assertTrue(torch.allclose(self.env.target_location[0, 1], torch.tensor([30.0, 0.0])))
+        # Static ground obstacle still obstructs target motion.
+        self.assertLess(float(self.env.target_location[0, 2, 0]), -30.0)
+
     def test_contact_penalises_without_terminating_the_episode(self) -> None:
         env = make_env(num_envs=2, auto_reset=True)
         positions = self.positions().expand(2, -1, -1).clone()

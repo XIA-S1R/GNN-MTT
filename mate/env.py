@@ -267,9 +267,6 @@ class TorchMultiAgentTracking:
             device=self.device,
             dtype=self.dtype,
         )
-        self._camera_radii = torch.full(
-            (batch, num_c), cfg.camera_radius, device=self.device, dtype=self.dtype
-        )
         self._camera_step_limits = torch.full(
             (batch, num_c), cfg.camera_step_size, device=self.device, dtype=self.dtype
         )
@@ -588,13 +585,13 @@ class TorchMultiAgentTracking:
         collision_info = self._move_cameras(camera_steps)
 
         steps = clip_norm(target_action, self.target_step_size)
-        circle_centers = torch.cat([self.obstacle_location, self.camera_location], dim=1)
-        circle_radii = torch.cat([self.obstacle_radius, self._camera_radii], dim=1)
-        steps = obstruct_steps(self.target_location, steps, circle_centers, circle_radii)
+        steps = obstruct_steps(
+            self.target_location, steps, self.obstacle_location, self.obstacle_radius
+        )
         target_candidate = (self.target_location + steps).clamp(
             -consts.TERRAIN_SIZE, consts.TERRAIN_SIZE
         )
-        # Camera contacts no longer end the episode, so they must not freeze target motion.
+        # UAVs fly above ground targets, so only static obstacles obstruct target motion.
         self.target_location = target_candidate
 
         self._compute_view_masks()

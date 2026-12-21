@@ -7,7 +7,7 @@ set -euo pipefail
 
 cd /home/sim/matev2
 PYTHON_BIN="${PYTHON_BIN:-/home/sim/venvs/mate_swanlab_20261201/bin/python}"
-ITERS="${ITERS:-800}"
+ITERS="${ITERS:-1200}"
 SEED="${SEED:-0}"
 BUDGETS=(${BUDGETS:-0.50 0.30 0.15})
 
@@ -50,10 +50,12 @@ for rho in "${BUDGETS[@]}"; do
     --collision-stick-cost 0.25 \
     --clearance-cost-weight 0.10 \
     --clearance-cost-weight-end 0.02 \
-    --clearance-decay-iterations 600 \
+    --clearance-decay-iterations 800 \
     --clearance-safe-margin 50.0 \
-    --boundary-overflow-cost 0.4 \
-    --task-completion-bonus 3.0 \
+    --boundary-overflow-cost 0.8 \
+    --tracking-base-reward 0.8 \
+    --tracking-progress-reward 0.8 \
+    --task-completion-bonus 15.0 \
     --freeze-graph-iterations 30 \
     --graph-mode learned \
     --comm-budget "$rho" \
