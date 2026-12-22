@@ -564,6 +564,105 @@ class SuccessRateAndBonusTests(unittest.TestCase):
         self.assertAlmostEqual(rc, 0.8 + 0.8 + 15.0, places=6)
         self.assertFalse(bool(env.active_tracking_tasks[0, 0]))
 
+    def test_pbrs_reward_telescopes_for_completion_and_cancels_failed_delivery(self) -> None:
+        gamma = 0.99
+        env = TorchMultiAgentTracking(
+            'MATE-4v8-9.yaml', num_envs=1, device='cpu', seed=21, auto_reset=False,
+            pbrs_reward=True, pbrs_bonus=40.0, pbrs_alpha=0.5, pbrs_gamma=gamma,
+        )
+        env.reset()
+        psi_m = int(env.checking_step_threshold)
+        env.obstacle_location.fill_(5000.0)
+        env.obstacle_radius.zero_()
+        env.camera_location[0] = torch.tensor(
+            [[0.0, 0.0], [-800.0, -800.0], [800.0, -800.0], [-800.0, 800.0]]
+        )
+        env.camera_orientation[0].fill_(0.0)
+        env.camera_viewing_angle[0].fill_(90.0)
+        env.camera_sight_range[0].fill_(600.0)
+
+        # Case 1: complete target 0 in exactly psi_m=40 steps.
+        env.active_tracking_tasks[0].zero_()
+        env.consecutive_tracked_steps[0].zero_()
+        env.active_tracking_tasks[0, 0] = True
+        env.target_location[0].fill_(-900.0)
+        env.target_location[0, 0] = torch.tensor([200.0, 0.0])
+        env.target_goals[0].fill_(-1)
+        env.target_goal_bits[0].zero_()
+
+        cam_act = torch.zeros(1, 4, 4)
+        tgt_act = torch.zeros(1, env.num_targets, 2)
+        discounted_sum = 0.0
+        step_rewards = []
+        for t in range(psi_m):
+            _, _, _, info = env.step((cam_act, tgt_act))
+            r_t = float(info['task_reward'][0])
+            step_rewards.append(r_t)
+            discounted_sum += (gamma ** t) * r_t
+
+        self.assertAlmostEqual(step_rewards[0], gamma * 0.5, places=5)
+        self.assertAlmostEqual(step_rewards[-1], 40.0 - 0.5 * (psi_m - 1), places=5)
+        self.assertAlmostEqual(discounted_sum, (gamma ** (psi_m - 1)) * 40.0, places=4)
+        self.assertEqual(int(env.successful_task_count[0]), 1)
+
+        # Case 2: track target 1 for 35 steps, then lose sight and let it deliver at warehouse -> 0 discounted net.
+        env.active_tracking_tasks[0].zero_()
+        env.consecutive_tracked_steps[0].zero_()
+        env.active_tracking_tasks[0, 1] = True
+        env.target_location[0].fill_(-900.0)
+        env.target_location[0, 1] = torch.tensor([200.0, 0.0])
+        env.target_goals[0, 1] = 0
+        env.target_goal_bits[0, 1].zero_()
+        env.target_goal_bits[0, 1, 0] = 1
+
+        fail_discounted = 0.0
+        for t in range(35):
+            _, _, _, info = env.step((cam_act, tgt_act))
+            fail_discounted += (gamma ** t) * float(info['task_reward'][0])
+
+        # Move target 1 out of view straight onto warehouse 0 (without abnormal -10 penalty).
+        env.target_location[0, 1] = env.warehouses[0].clone()
+        _, _, _, info = env.step((cam_act, tgt_act))
+        clawback = float(info['task_reward'][0])
+        fail_discounted += (gamma ** 35) * clawback
+        self.assertAlmostEqual(clawback, -17.5, places=5)
+        self.assertAlmostEqual(fail_discounted, 0.0, places=4)
+
+    def test_pbrs_truncation_uses_pre_reset_potential_with_auto_reset(self) -> None:
+        gamma = 0.99
+        env = TorchMultiAgentTracking(
+            'MATE-4v8-9.yaml', num_envs=1, device='cpu', seed=5,
+            auto_reset=True, max_episode_steps=3,
+            pbrs_reward=True, pbrs_bonus=40.0, pbrs_alpha=0.5, pbrs_gamma=gamma,
+        )
+        env.reset()
+        env.obstacle_location.fill_(5000.0)
+        env.obstacle_radius.zero_()
+        env.camera_location[0] = torch.tensor(
+            [[0.0, 0.0], [-800.0, -800.0], [800.0, -800.0], [-800.0, 800.0]]
+        )
+        env.camera_orientation[0].fill_(0.0)
+        env.camera_viewing_angle[0].fill_(90.0)
+        env.camera_sight_range[0].fill_(600.0)
+        env.active_tracking_tasks[0].zero_()
+        env.consecutive_tracked_steps[0].zero_()
+        env.active_tracking_tasks[0, 0] = True
+        env.target_location[0].fill_(-900.0)
+        env.target_location[0, 0] = torch.tensor([200.0, 0.0])
+        env.target_goals[0].fill_(-1)
+        env.target_goal_bits[0].zero_()
+
+        cam_act = torch.zeros(1, 4, 4)
+        tgt_act = torch.zeros(1, env.num_targets, 2)
+        for _ in range(2):
+            _, _, done, _ = env.step((cam_act, tgt_act))
+            self.assertFalse(bool(done[0]))
+        _, _, done, info = env.step((cam_act, tgt_act))
+        self.assertTrue(bool(done[0]))
+        self.assertTrue(bool(info['truncated'][0]))
+        # Pre-reset Phi(s_3) = 1.5 and Phi(s_2) = 1.0 -> 0.99 * 1.5 - 1.0 = +0.485.
+        self.assertAlmostEqual(float(info['task_reward'][0]), gamma * 1.5 - 1.0, places=5)
+
 
 class OptimizationEquivalenceTests(unittest.TestCase):
     def test_obstruct_steps_vectorized_matches_sequential_including_multi_hit(self) -> None:

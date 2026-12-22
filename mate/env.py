@@ -29,6 +29,10 @@ ABNORMAL_DELIVERY_PENALTY = -10.0
 TASK_COMPLETION_BONUS = 3.0
 TRACKING_BASE_REWARD = 1.0
 TRACKING_PROGRESS_REWARD = 0.0
+PBRS_REWARD = False
+PBRS_BONUS = 40.0
+PBRS_ALPHA = 0.5
+PBRS_GAMMA = 0.99
 # Per-agent safety costs (never averaged across the team before the policy sees them).
 # Collisions no longer terminate the episode, so the *event* pulse has to be small
 # relative to the per-step task reward (~2 per step for 4 cameras); otherwise
@@ -85,6 +89,10 @@ class TorchMultiAgentTracking:
         task_completion_bonus: Optional[float] = None,
         tracking_base_reward: Optional[float] = None,
         tracking_progress_reward: Optional[float] = None,
+        pbrs_reward: Optional[bool] = None,
+        pbrs_bonus: Optional[float] = None,
+        pbrs_alpha: Optional[float] = None,
+        pbrs_gamma: Optional[float] = None,
         compute_target_obs: bool = True,
         **kwargs,
     ) -> None:
@@ -142,6 +150,19 @@ class TorchMultiAgentTracking:
             else tracking_progress_reward,
             'tracking_progress_reward',
         )
+        self.pbrs_reward = bool(PBRS_REWARD if pbrs_reward is None else pbrs_reward)
+        self.pbrs_bonus = _nonnegative(
+            PBRS_BONUS if pbrs_bonus is None else pbrs_bonus,
+            'pbrs_bonus',
+        )
+        self.pbrs_alpha = _nonnegative(
+            PBRS_ALPHA if pbrs_alpha is None else pbrs_alpha,
+            'pbrs_alpha',
+        )
+        gamma_val = float(PBRS_GAMMA if pbrs_gamma is None else pbrs_gamma)
+        if not 0.0 <= gamma_val <= 1.0:
+            raise ValueError(f'pbrs_gamma must be in [0, 1]; got {gamma_val!r}.')
+        self.pbrs_gamma = gamma_val
 
         cfg = self.config
         self.num_cameras = cfg.num_cameras
@@ -443,13 +464,35 @@ class TorchMultiAgentTracking:
 
 
 
+    def _compute_pbrs_potential(self) -> torch.Tensor:
+        """Potential Phi(s) = sum_{k in G_active} alpha * B * rho_k."""
+
+        progress = (
+            self.consecutive_tracked_steps.to(self.dtype)
+            / max(float(self.checking_step_threshold), 1.0)
+        ).clamp(0.0, 1.0)
+        active_progress = torch.where(
+            self.active_tracking_tasks, progress, torch.zeros_like(progress)
+        )
+        return (self.pbrs_alpha * self.pbrs_bonus) * active_progress.sum(dim=-1)
+
     def step(self, action: Actions) -> StepResult:
 
         camera_action, target_action = action
+        if self.pbrs_reward:
+            phi_prev = self._compute_pbrs_potential()
+            prev_succ = self.successful_task_count.clone()
         camera_rewards, collision_info = self._simulate(camera_action, target_action)
         # Contacts no longer block goal bookkeeping: the episode keeps running.
         punish = self._assign_goals(None)
-        task_reward = camera_rewards + punish
+        if self.pbrs_reward:
+            # Compute Phi(s_{t+1}) before auto_reset overwrites done_rows so truncated
+            # episodes do not emit a spurious -Phi(s_T) drop on the final step.
+            phi_next = self._compute_pbrs_potential()
+            delta_succ = (self.successful_task_count - prev_succ).to(self.dtype)
+            task_reward = self.pbrs_bonus * delta_succ + self.pbrs_gamma * phi_next - phi_prev
+        else:
+            task_reward = camera_rewards + punish
         safety = self._compute_safety_costs(collision_info)
         agent_safety_cost = safety['agent_safety_cost']
         # Team-level net aggregation, kept only for the legacy ``raw_reward`` interface; the

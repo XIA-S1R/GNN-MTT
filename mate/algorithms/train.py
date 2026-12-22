@@ -22,6 +22,10 @@ from mate.env import (
     CLEARANCE_SAFE_MARGIN,
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
+    PBRS_ALPHA,
+    PBRS_BONUS,
+    PBRS_GAMMA,
+    PBRS_REWARD,
     TASK_COMPLETION_BONUS,
     TRACKING_BASE_REWARD,
     TRACKING_PROGRESS_REWARD,
@@ -420,6 +424,30 @@ def main() -> None:
         help='quadratic progress reward weight w_2 in (w_0 + w_2 * rho^2) * exp(-eps*(N-1))',
     )
     parser.add_argument(
+        '--pbrs-reward',
+        action='store_true',
+        default=PBRS_REWARD,
+        help='use PBRS task reward B * delta_succ + gamma * Phi(s_{t+1}) - Phi(s_t) without abnormal delivery penalty',
+    )
+    parser.add_argument(
+        '--pbrs-bonus',
+        type=float,
+        default=PBRS_BONUS,
+        help='PBRS completion scale B (total discounted task return per completed attempt)',
+    )
+    parser.add_argument(
+        '--pbrs-alpha',
+        type=float,
+        default=PBRS_ALPHA,
+        help='PBRS potential scale alpha in Phi(s) = sum alpha * B * rho_k',
+    )
+    parser.add_argument(
+        '--pbrs-gamma',
+        type=float,
+        default=PBRS_GAMMA,
+        help='discount factor gamma used inside PBRS shaping gamma * Phi(s_{t+1}) - Phi(s_t)',
+    )
+    parser.add_argument(
         '--comm-budget',
         type=float,
         default=None,
@@ -622,8 +650,14 @@ def main() -> None:
         'task_completion_bonus': args.task_completion_bonus,
         'tracking_base_reward': args.tracking_base_reward,
         'tracking_progress_reward': args.tracking_progress_reward,
+        'pbrs_reward': bool(args.pbrs_reward),
+        'pbrs_bonus': args.pbrs_bonus,
+        'pbrs_alpha': args.pbrs_alpha,
+        'pbrs_gamma': args.pbrs_gamma,
     }
-    if any(value < 0 for value in safety_kwargs.values()):
+    if not 0.0 <= args.pbrs_gamma <= 1.0:
+        parser.error('pbrs-gamma must be in [0, 1].')
+    if any(value < 0 for value in safety_kwargs.values() if not isinstance(value, bool)):
         parser.error('every safety-cost weight must be nonnegative.')
 
     device = _resolve_device(args.device)

@@ -9,6 +9,7 @@ set -euo pipefail
 #   STAGE1_PHASE=full          bash experiments/stage1_v3_base.sh   # 1200-iter full V4 baseline (PID-Lagrangian)
 #   STAGE1_PHASE=v4_harvest_ft   bash experiments/stage1_v3_base.sh # 250-iter warm-start harvest reward check
 #   STAGE1_PHASE=v4_harvest_full bash experiments/stage1_v3_base.sh # 1200-iter from-scratch harvest reward + PID baseline
+#   STAGE1_PHASE=v4_pbrs         bash experiments/stage1_v3_base.sh # 1200-iter PBRS (B=40, alpha=0.5) + 128-Actor + 256-Critic
 
 cd /home/sim/matev2
 PYTHON_BIN="${PYTHON_BIN:-/home/sim/venvs/mate_swanlab_20261201/bin/python}"
@@ -135,6 +136,7 @@ case "$PHASE" in
     ;;
   v4_harvest_full)
     ITERS="${ITERS:-1200}"
+    SAFETY_LAMBDA_MIN="${SAFETY_LAMBDA_MIN:-0.25}"
     RUN_NAME="v4-stage1-harvest-${RUN_TAG}-${ITERS}iter-seed${SEED}"
     BONUS=15.0
     extra_safety_args+=(
@@ -146,6 +148,37 @@ case "$PHASE" in
       --safety-pid-kd 2.0
       --safety-pid-ema 0.8
       --safety-lambda-init 1.0
+      --safety-lambda-min "$SAFETY_LAMBDA_MIN"
+      --safety-lambda-max 8.0
+      --safety-warmup-iterations 30
+      --soft-cost-weight 1.0
+      --boundary-overflow-cost 0.8
+      --collision-stick-cost 0.25
+      --clearance-cost-weight 0.10
+      --clearance-cost-weight-end 0.02
+      --clearance-decay-iterations 800
+      --clearance-safe-margin 50.0
+    )
+    ;;
+  v4_pbrs)
+    ITERS="${ITERS:-1200}"
+    HIDDEN_DIM="${HIDDEN_DIM:-128}"
+    CRITIC_TASK_HIDDEN_DIM="${CRITIC_TASK_HIDDEN_DIM:-256}"
+    CRITIC_COST_HIDDEN_DIM="${CRITIC_COST_HIDDEN_DIM:-128}"
+    SAFETY_LAMBDA_MIN="${SAFETY_LAMBDA_MIN:-0.25}"
+    RUN_NAME="v4-stage1-pbrs-${RUN_TAG}-${ITERS}iter-seed${SEED}"
+    extra_safety_args+=(
+      --pbrs-reward
+      --pbrs-bonus 40.0
+      --pbrs-alpha 0.5
+      --pbrs-gamma 0.99
+      --safety-budget 0.05
+      --safety-pid-kp 2.0
+      --safety-pid-ki 0.2
+      --safety-pid-kd 2.0
+      --safety-pid-ema 0.8
+      --safety-lambda-init 1.0
+      --safety-lambda-min "$SAFETY_LAMBDA_MIN"
       --safety-lambda-max 8.0
       --safety-warmup-iterations 30
       --soft-cost-weight 1.0
@@ -158,7 +191,7 @@ case "$PHASE" in
     )
     ;;
   *)
-    echo "Unknown STAGE1_PHASE=$PHASE (expected v4a_entity, v4a_full, v4b_pid, full, quarantine, v4_harvest_ft, or v4_harvest_full)" >&2
+    echo "Unknown STAGE1_PHASE=$PHASE (expected v4a_entity, v4a_full, v4b_pid, full, quarantine, v4_harvest_ft, v4_harvest_full, or v4_pbrs)" >&2
     exit 1
     ;;
 esac

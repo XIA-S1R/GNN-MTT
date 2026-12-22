@@ -1,6 +1,6 @@
 # Newthoughts.md —— 当前代码设计与原论文的差异及设计原因
 
-> 更新：2026-12-21 · 范围：`mate/env.py`、`mate/multicamera.py`、`mate/constants.py`、`mate/wrappers.py`、`mate/algorithms/model.py`、`mate/algorithms/ppo.py`、`mate/algorithms/train.py`、`analysis/replay_deterministic_eval.py`
+> 更新：2026-12-22 · 范围：`mate/env.py`、`mate/multicamera.py`、`mate/constants.py`、`mate/wrappers.py`、`mate/algorithms/model.py`、`mate/algorithms/ppo.py`、`mate/algorithms/train.py`、`analysis/replay_deterministic_eval.py`
 > 本文档聚焦**“当前代码相对 `paper.pdf`（及原版 MATE）改动了什么、为什么要这么改”**，用于论文方法章节对齐与实验设计说明。
 
 ---
@@ -28,7 +28,7 @@
 
 | 维度 | 原论文 / 原版 MATE | 当前代码实现 | 所在文件 |
 |---|---|---|---|
-| **任务奖励 vs 安全代价** | 团队标量广播（四机相同）；曾用 `-0.5/step` 密集碰撞惩罚与 `-0.1/step` 越界惩罚 | **混合口径**：任务跟踪奖励 `task_rewards`（含每步反重复覆盖项与 `TASK_COMPLETION_BONUS = 3.0` 达标完成脉冲）仍团队共享；安全代价 `agent_safety_cost` **逐机独立扣除**（`reward = task_rewards - safety_costs`），绕过 `AuxiliaryCameraRewards` 的团队平均 | `mate/env.py`、`mate/multicamera.py` |
+| **任务奖励 vs 安全代价** | 团队标量广播（四机相同）；曾用 `-0.5/step` 密集碰撞惩罚与 `-0.1/step` 越界惩罚 | **混合口径**：任务跟踪奖励 `task_rewards`（默认每步反重复覆盖 + `TASK_COMPLETION_BONUS`；可选启用 `--pbrs-reward` 势能塑形直接面向 `success_rate`）仍团队共享；安全代价 `agent_safety_cost` **逐机独立扣除**（`reward = task_rewards - safety_costs`），绕过 `AuxiliaryCameraRewards` 的团队平均 | `mate/env.py`、`mate/multicamera.py` |
 | **安全代价构成** | 单一密集步惩罚 | 拆为五项：`COLLISION_HIT_COST = 0.5`（首次接触事件脉冲）、`COLLISION_STICK_COST`（默认 `0.05`，v3 实验基准 `0.30`；持续贴障代价）、`CLEARANCE_COST_WEIGHT`（默认 `0.15`，基准 `0.20`）与 `CLEARANCE_SAFE_MARGIN`（默认 `40.0`，基准 `80.0`）内的 $C^1$ 有界二次障碍/友机势能场、`BOUNDARY_OVERFLOW_COST = 0.1`（按越界溢出比例计费；基准 `0.4`）、`BOUNDARY_CLEARANCE_WEIGHT = 0.15`（`BOUNDARY_SAFE_MARGIN = 60.0` 内的 $C^1$ 有界二次边界距离势能场，计入 `agent_boundary_cost`） | `mate/env.py`、`mate/algorithms/train.py` |
 | **Critic 结构** | 论文结构图暗示 centralized critic；原伪代码为单输出 `V(m_t)` | **正统 CTDE 独立非对称双分支 `CentralizedCritic`**：与纯 Actor `CommunicationPolicy` 零参数共享，双优化器独立反传与裁剪；`V_task` 接归一化全局 `StatePipeline(env.state())` → **2 层 256 维 MLP** + **256 维 `task_gru`**（`--critic-task-hidden-dim 256`，团队广播），`V_cost` 保持局部 `obs_i` → 单层 128 维 + 128 维 `cost_gru`（`--critic-cost-hidden-dim 128`，逐机输出），支持 `evaluate_sequence` 批处理加速 | `mate/algorithms/model.py`、`mate/algorithms/ppo.py`、`mate/constants.py`、`mate/wrappers.py` |
 | **Actor 优势归因** | 单一联合优势驱动单头/联合头 | **分头归因**：`policy_head`（云台）仅使用标准化后的 `adv_cam = norm(A_task)`；`movement_head`（移动）使用先相减再标准化的 `adv_mov = norm(A_task - beta_cost * A_cost)` | `mate/algorithms/ppo.py` |
@@ -145,3 +145,7 @@
    - **`CentralizedCritic` `V_task` 扩容**：`state_encoder` 由单层 `128` 升级为 **2 层 `256` 维 MLP**（`LayerNorm -> Linear(256) -> ReLU -> Linear(256) -> ReLU`），`task_gru` 扩至 **`256` 维**（`--critic-task-hidden-dim 256`），提升长时程收割与跨机进度接力的价值估计与信用分配精度；`V_cost` 保持 `128` 维（`--critic-cost-hidden-dim 128`），避免在已达 `EV_cost = 0.97+` 的局部安全分支上引入无谓过拟合。参数量：`V_task` `126,369 → 514,721`（`V_cost` 维持 `117,919`），Critic 总量 `244,288 → 632,640`（`2.59×`）。
    - **Actor `GRU` 与消息通道扩容**：新增 `--hidden-dim`（默认由 `128` 升至 **`256`**），同步拓宽 `EntityCentricEncoder.fusion (288→256)`、`nn.GRU (256→256)`、`FullGraphAttention` 输入端、`MaskedSelfAttention (256→256)` 通信消息带宽以及双输出头输入 `[h_i, x_i] (512→25)`，在不增加手工特征的前提下为“目标短时记忆 + 跨机进度接力”提供更大隐空间容量；Actor 参数量 `563,802 → 1,187,802`（`2.11×`）。
    - **向后兼容**：`analysis/replay_deterministic_eval.py` 自动从 checkpoint 的 `gru.weight_hh_l0` 与 `gat.proj_value.weight` 推断 `hidden_dim` / `gat_dim`，确保旧 128 维权重仍可直接回放加载；`experiments/stage1_v3_base.sh` 中的历史 `v4_harvest_ft` 分支显式保留 `HIDDEN_DIM=128`。
+8. **面向 `success_rate` 的 PBRS 势能奖励塑形（2026-12-22）**（[env.py](file:///c:/XIA_SIR/研二资料/matev2/mate/env.py)、[train.py](file:///c:/XIA_SIR/研二资料/matev2/mate/algorithms/train.py)、[replay_deterministic_eval.py](file:///c:/XIA_SIR/研二资料/matev2/analysis/replay_deterministic_eval.py)、[stage1_v3_base.sh](file:///c:/XIA_SIR/研二资料/matev2/experiments/stage1_v3_base.sh)）：
+   - **动机**：漏斗诊断显示 `0.8 + 0.8ρ² + bonus=15.0` 仍允许“20–39 步半成品套利”（失败任务中超半数在 `20–39` 步烂尾），延迟 `-10` 抵仓罚分无法消除半途高收益错配。
+   - **PBRS 势能与奖励定义**：新增可选开关 `--pbrs-reward`（默认关闭，保持原接口与单测兼容），配 `--pbrs-bonus`（$B=40.0$）、`--pbrs-alpha`（$\alpha=0.5$）、`--pbrs-gamma`（$\gamma=0.99$）。势能函数 $\Phi(s_t) = \sum_{k \in \mathcal{G}_{\text{active}}(t)} \alpha B \cdot \rho_{k,t} = \sum 20.0 \cdot \rho_{k,t}$，单步任务奖励 $R'_t = B \cdot \Delta N_{\text{succ}}(t) + \gamma \Phi(s_{t+1}) - \Phi(s_t)$，并取消额外 `-10` 异常交割罚分。
+   - **性质与防踩坑实现**：每跟踪 1 步获得 `+0.495 ~ +0.305` 温和过程引导，第 40 步达标脉冲 `+20.5`（单次完成总折扣净回报严格等于 $\gamma^{39} B$），而任何未满 40 步抵仓失败的尝试（如 35 步回吐 `-17.5`）其折扣净回报严格为 `0.0`，正负脉冲对称且总尺度锚定 `40.0`；[env.py](file:///c:/XIA_SIR/研二资料/matev2/mate/env.py) 在 `step()` 中于 `auto_reset` 覆写 `done_rows` **之前** 计算 $\Phi(s_{t+1})$，防止 600 步截断时误归零产生虚假负脉冲。配套配置 `STAGE1_PHASE=v4_pbrs`（配置 A：`128` 维 Actor + `256` 维 `V_task` Critic + `128` 维 `V_cost` Critic，`safety_lambda_min=0.25`）。

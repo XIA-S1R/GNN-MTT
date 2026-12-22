@@ -30,6 +30,10 @@ from mate.env import (
     CLEARANCE_SAFE_MARGIN,
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
+    PBRS_ALPHA,
+    PBRS_BONUS,
+    PBRS_GAMMA,
+    PBRS_REWARD,
     TASK_COMPLETION_BONUS,
     TRACKING_BASE_REWARD,
     TRACKING_PROGRESS_REWARD,
@@ -47,6 +51,10 @@ SAFETY_DEFAULTS = {
     'task_completion_bonus': TASK_COMPLETION_BONUS,
     'tracking_base_reward': TRACKING_BASE_REWARD,
     'tracking_progress_reward': TRACKING_PROGRESS_REWARD,
+    'pbrs_reward': PBRS_REWARD,
+    'pbrs_bonus': PBRS_BONUS,
+    'pbrs_alpha': PBRS_ALPHA,
+    'pbrs_gamma': PBRS_GAMMA,
 }
 
 
@@ -60,7 +68,10 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
     config = run_args.get("config", "MATE-4v8-9.yaml")
     # Replay has to use the same safety costs the policy was trained with, otherwise the
     # returns it reports are not comparable to the training curves.
-    safety_kwargs = {key: float(run_args.get(key, default)) for key, default in SAFETY_DEFAULTS.items()}
+    safety_kwargs = {
+        key: bool(run_args.get(key, default)) if isinstance(default, bool) else float(run_args.get(key, default))
+        for key, default in SAFETY_DEFAULTS.items()
+    }
     env = TorchMultiCamera(
         config, num_envs=num_envs, device=device, seed=seed, include_state=False, **safety_kwargs
     )
