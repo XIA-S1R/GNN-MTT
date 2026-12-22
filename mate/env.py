@@ -33,6 +33,7 @@ PBRS_REWARD = False
 PBRS_BONUS = 40.0
 PBRS_ALPHA = 0.5
 PBRS_GAMMA = 0.99
+PBRS_BLEND = 1.0
 # Per-agent safety costs (never averaged across the team before the policy sees them).
 # Collisions no longer terminate the episode, so the *event* pulse has to be small
 # relative to the per-step task reward (~2 per step for 4 cameras); otherwise
@@ -67,6 +68,13 @@ def _nonnegative(value: Any, name: str) -> float:
     return value
 
 
+def _unit_interval(value: Any, name: str) -> float:
+    value = float(value)
+    if not 0.0 <= value <= 1.0 or not value == value:
+        raise ValueError(f'{name} must be a finite float in [0, 1]; got {value!r}.')
+    return value
+
+
 
 class TorchMultiAgentTracking:
 
@@ -93,6 +101,7 @@ class TorchMultiAgentTracking:
         pbrs_bonus: Optional[float] = None,
         pbrs_alpha: Optional[float] = None,
         pbrs_gamma: Optional[float] = None,
+        pbrs_blend: Optional[float] = None,
         compute_target_obs: bool = True,
         **kwargs,
     ) -> None:
@@ -163,6 +172,10 @@ class TorchMultiAgentTracking:
         if not 0.0 <= gamma_val <= 1.0:
             raise ValueError(f'pbrs_gamma must be in [0, 1]; got {gamma_val!r}.')
         self.pbrs_gamma = gamma_val
+        self.pbrs_blend = _unit_interval(
+            PBRS_BLEND if pbrs_blend is None else pbrs_blend,
+            'pbrs_blend',
+        )
 
         cfg = self.config
         self.num_cameras = cfg.num_cameras
@@ -479,20 +492,26 @@ class TorchMultiAgentTracking:
     def step(self, action: Actions) -> StepResult:
 
         camera_action, target_action = action
-        if self.pbrs_reward:
+        use_pbrs = self.pbrs_reward and self.pbrs_blend > 0.0
+        if use_pbrs:
             phi_prev = self._compute_pbrs_potential()
             prev_succ = self.successful_task_count.clone()
         camera_rewards, collision_info = self._simulate(camera_action, target_action)
         # Contacts no longer block goal bookkeeping: the episode keeps running.
         punish = self._assign_goals(None)
-        if self.pbrs_reward:
+        dense_reward = camera_rewards + punish
+        if use_pbrs:
             # Compute Phi(s_{t+1}) before auto_reset overwrites done_rows so truncated
             # episodes do not emit a spurious -Phi(s_T) drop on the final step.
             phi_next = self._compute_pbrs_potential()
             delta_succ = (self.successful_task_count - prev_succ).to(self.dtype)
-            task_reward = self.pbrs_bonus * delta_succ + self.pbrs_gamma * phi_next - phi_prev
+            pbrs_term = self.pbrs_bonus * delta_succ + self.pbrs_gamma * phi_next - phi_prev
+            if self.pbrs_blend >= 1.0:
+                task_reward = pbrs_term
+            else:
+                task_reward = (1.0 - self.pbrs_blend) * dense_reward + self.pbrs_blend * pbrs_term
         else:
-            task_reward = camera_rewards + punish
+            task_reward = dense_reward
         safety = self._compute_safety_costs(collision_info)
         agent_safety_cost = safety['agent_safety_cost']
         # Team-level net aggregation, kept only for the legacy ``raw_reward`` interface; the

@@ -10,6 +10,7 @@ set -euo pipefail
 #   STAGE1_PHASE=v4_harvest_ft   bash experiments/stage1_v3_base.sh # 250-iter warm-start harvest reward check
 #   STAGE1_PHASE=v4_harvest_full bash experiments/stage1_v3_base.sh # 1200-iter from-scratch harvest reward + PID baseline
 #   STAGE1_PHASE=v4_pbrs         bash experiments/stage1_v3_base.sh # 1200-iter PBRS (B=40, alpha=0.5) + 128-Actor + 256-Critic
+#   STAGE1_PHASE=v4_pbrs_anneal  bash experiments/stage1_v3_base.sh # 1400-iter Dense->PBRS (B=80) annealed reward + 128-Actor + 256-Critic
 
 cd /home/sim/matev2
 PYTHON_BIN="${PYTHON_BIN:-/home/sim/venvs/mate_swanlab_20261201/bin/python}"
@@ -190,8 +191,47 @@ case "$PHASE" in
       --clearance-safe-margin 50.0
     )
     ;;
+  v4_pbrs_anneal)
+    ITERS="${ITERS:-1400}"
+    HIDDEN_DIM="${HIDDEN_DIM:-128}"
+    CRITIC_TASK_HIDDEN_DIM="${CRITIC_TASK_HIDDEN_DIM:-256}"
+    CRITIC_COST_HIDDEN_DIM="${CRITIC_COST_HIDDEN_DIM:-128}"
+    SAFETY_LAMBDA_MIN="${SAFETY_LAMBDA_MIN:-0.25}"
+    ENTROPY_DECAY="${ENTROPY_DECAY:-700}"
+    BONUS=15.0
+    PBRS_BONUS="${PBRS_BONUS:-80.0}"
+    PBRS_ANNEAL_START="${PBRS_ANNEAL_START:-250}"
+    PBRS_ANNEAL_END="${PBRS_ANNEAL_END:-650}"
+    RUN_NAME="v4-stage1-pbrs-anneal-${RUN_TAG}-${ITERS}iter-seed${SEED}"
+    extra_safety_args+=(
+      --tracking-base-reward 0.8
+      --tracking-progress-reward 0.8
+      --pbrs-reward
+      --pbrs-bonus "$PBRS_BONUS"
+      --pbrs-alpha 0.5
+      --pbrs-gamma 0.99
+      --pbrs-anneal-start "$PBRS_ANNEAL_START"
+      --pbrs-anneal-end "$PBRS_ANNEAL_END"
+      --safety-budget 0.05
+      --safety-pid-kp 2.0
+      --safety-pid-ki 0.2
+      --safety-pid-kd 2.0
+      --safety-pid-ema 0.8
+      --safety-lambda-init 1.0
+      --safety-lambda-min "$SAFETY_LAMBDA_MIN"
+      --safety-lambda-max 8.0
+      --safety-warmup-iterations 30
+      --soft-cost-weight 1.0
+      --boundary-overflow-cost 0.8
+      --collision-stick-cost 0.25
+      --clearance-cost-weight 0.10
+      --clearance-cost-weight-end 0.02
+      --clearance-decay-iterations 800
+      --clearance-safe-margin 50.0
+    )
+    ;;
   *)
-    echo "Unknown STAGE1_PHASE=$PHASE (expected v4a_entity, v4a_full, v4b_pid, full, quarantine, v4_harvest_ft, v4_harvest_full, or v4_pbrs)" >&2
+    echo "Unknown STAGE1_PHASE=$PHASE (expected v4a_entity, v4a_full, v4b_pid, full, quarantine, v4_harvest_ft, v4_harvest_full, v4_pbrs, or v4_pbrs_anneal)" >&2
     exit 1
     ;;
 esac

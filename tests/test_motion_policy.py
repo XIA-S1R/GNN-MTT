@@ -663,6 +663,74 @@ class SuccessRateAndBonusTests(unittest.TestCase):
         # Pre-reset Phi(s_3) = 1.5 and Phi(s_2) = 1.0 -> 0.99 * 1.5 - 1.0 = +0.485.
         self.assertAlmostEqual(float(info['task_reward'][0]), gamma * 1.5 - 1.0, places=5)
 
+    def test_pbrs_blend_interpolates_dense_and_pbrs_rewards(self) -> None:
+        common = dict(
+            num_envs=1,
+            device='cpu',
+            seed=31,
+            auto_reset=False,
+            tracking_base_reward=0.8,
+            tracking_progress_reward=0.8,
+            task_completion_bonus=15.0,
+        )
+        envs = {
+            'dense': TorchMultiAgentTracking('MATE-4v8-9.yaml', pbrs_reward=False, **common),
+            'blend0': TorchMultiAgentTracking(
+                'MATE-4v8-9.yaml', pbrs_reward=True, pbrs_bonus=80.0, pbrs_alpha=0.5, pbrs_gamma=0.99, pbrs_blend=0.0, **common
+            ),
+            'blend05': TorchMultiAgentTracking(
+                'MATE-4v8-9.yaml', pbrs_reward=True, pbrs_bonus=80.0, pbrs_alpha=0.5, pbrs_gamma=0.99, pbrs_blend=0.5, **common
+            ),
+            'blend1': TorchMultiAgentTracking(
+                'MATE-4v8-9.yaml', pbrs_reward=True, pbrs_bonus=80.0, pbrs_alpha=0.5, pbrs_gamma=0.99, pbrs_blend=1.0, **common
+            ),
+        }
+        cam_act = torch.zeros(1, 4, 4)
+        tgt_act = torch.zeros(1, 8, 2)
+        rewards = {}
+        for name, env in envs.items():
+            env.reset()
+            env.obstacle_location.fill_(5000.0)
+            env.obstacle_radius.zero_()
+            env.camera_location[0] = torch.tensor(
+                [[0.0, 0.0], [-800.0, -800.0], [800.0, -800.0], [-800.0, 800.0]]
+            )
+            env.camera_orientation[0].fill_(0.0)
+            env.camera_viewing_angle[0].fill_(90.0)
+            env.camera_sight_range[0].fill_(600.0)
+            env.active_tracking_tasks[0].zero_()
+            env.consecutive_tracked_steps[0].zero_()
+            env.active_tracking_tasks[0, 0] = True
+            env.consecutive_tracked_steps[0, 0] = 10
+            env.target_location[0].fill_(-900.0)
+            env.target_location[0, 0] = torch.tensor([200.0, 0.0])
+            env.target_goals[0].fill_(-1)
+            env.target_goal_bits[0].zero_()
+            _, _, _, info = env.step((cam_act, tgt_act))
+            rewards[name] = float(info['task_reward'][0])
+
+        self.assertAlmostEqual(rewards['blend0'], rewards['dense'], places=5)
+        self.assertAlmostEqual(
+            rewards['blend05'],
+            0.5 * rewards['dense'] + 0.5 * rewards['blend1'],
+            places=5,
+        )
+        # Dynamic mutation mid-episode behaves identically to constructing with pbrs_blend=0.5.
+        dyn = envs['blend0']
+        dyn.pbrs_blend = 0.5
+        _, _, _, dyn_info = dyn.step((cam_act, tgt_act))
+        expected_dense = 0.8 + 0.8 * (12.0 / 40.0) ** 2
+        expected_pbrs = 0.99 * (40.0 * 12.0 / 40.0) - (40.0 * 11.0 / 40.0)
+        self.assertAlmostEqual(
+            float(dyn_info['task_reward'][0]),
+            0.5 * expected_dense + 0.5 * expected_pbrs,
+            places=5,
+        )
+        with self.assertRaises(ValueError):
+            TorchMultiAgentTracking('MATE-4v8-9.yaml', num_envs=1, device='cpu', pbrs_blend=-0.1)
+        with self.assertRaises(ValueError):
+            TorchMultiAgentTracking('MATE-4v8-9.yaml', num_envs=1, device='cpu', pbrs_blend=1.1)
+
 
 class OptimizationEquivalenceTests(unittest.TestCase):
     def test_obstruct_steps_vectorized_matches_sequential_including_multi_hit(self) -> None:

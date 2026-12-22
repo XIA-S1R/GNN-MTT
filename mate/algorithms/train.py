@@ -23,6 +23,7 @@ from mate.env import (
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
     PBRS_ALPHA,
+    PBRS_BLEND,
     PBRS_BONUS,
     PBRS_GAMMA,
     PBRS_REWARD,
@@ -448,6 +449,18 @@ def main() -> None:
         help='discount factor gamma used inside PBRS shaping gamma * Phi(s_{t+1}) - Phi(s_t)',
     )
     parser.add_argument(
+        '--pbrs-anneal-start',
+        type=int,
+        default=0,
+        help='iteration at which linear annealing from dense task reward (beta=0) to PBRS (beta=1) begins',
+    )
+    parser.add_argument(
+        '--pbrs-anneal-end',
+        type=int,
+        default=0,
+        help='iteration at which linear annealing reaches pure PBRS (beta=1.0); 0 disables annealing',
+    )
+    parser.add_argument(
         '--comm-budget',
         type=float,
         default=None,
@@ -654,9 +667,19 @@ def main() -> None:
         'pbrs_bonus': args.pbrs_bonus,
         'pbrs_alpha': args.pbrs_alpha,
         'pbrs_gamma': args.pbrs_gamma,
+        'pbrs_blend': PBRS_BLEND,
     }
     if not 0.0 <= args.pbrs_gamma <= 1.0:
         parser.error('pbrs-gamma must be in [0, 1].')
+    if args.pbrs_anneal_start < 0 or args.pbrs_anneal_end < 0:
+        parser.error('pbrs-anneal-start and pbrs-anneal-end must be nonnegative.')
+    if args.pbrs_anneal_end > 0:
+        if not args.pbrs_reward:
+            parser.error('--pbrs-anneal-end requires --pbrs-reward.')
+        if args.pbrs_anneal_end <= args.pbrs_anneal_start:
+            parser.error('--pbrs-anneal-end must be greater than --pbrs-anneal-start.')
+    elif args.pbrs_anneal_start > 0:
+        parser.error('--pbrs-anneal-start requires --pbrs-anneal-end > --pbrs-anneal-start.')
     if any(value < 0 for value in safety_kwargs.values() if not isinstance(value, bool)):
         parser.error('every safety-cost weight must be nonnegative.')
 
@@ -850,6 +873,15 @@ def main() -> None:
             env.env.clearance_cost_weight = base_clearance_weight + clr_progress * (
                 args.clearance_cost_weight_end - base_clearance_weight
             )
+        if args.pbrs_reward and args.pbrs_anneal_end > args.pbrs_anneal_start:
+            env.env.pbrs_blend = min(
+                max(
+                    (iteration - args.pbrs_anneal_start)
+                    / float(args.pbrs_anneal_end - args.pbrs_anneal_start),
+                    0.0,
+                ),
+                1.0,
+            )
         start_time = time.perf_counter()
         entropy_schedule_step += 1
         schedule_progress = min(
@@ -874,12 +906,16 @@ def main() -> None:
         }
         if trainer.critic_optimizer is not None:
             record['critic_learning_rate'] = float(trainer.critic_optimizer.param_groups[0]['lr'])
+        if args.pbrs_reward:
+            record['pbrs_blend'] = float(env.env.pbrs_blend)
 
         if args.eval_every and iteration % args.eval_every == 0:
             eval_safety_kwargs = {
                 **safety_kwargs,
                 'clearance_cost_weight': float(env.env.clearance_cost_weight),
             }
+            if args.pbrs_reward:
+                eval_safety_kwargs['pbrs_blend'] = 1.0
             evaluation = evaluate_policy(
                 policy,
                 args.config,

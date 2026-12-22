@@ -31,6 +31,7 @@ from mate.env import (
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
     PBRS_ALPHA,
+    PBRS_BLEND,
     PBRS_BONUS,
     PBRS_GAMMA,
     PBRS_REWARD,
@@ -55,6 +56,7 @@ SAFETY_DEFAULTS = {
     'pbrs_bonus': PBRS_BONUS,
     'pbrs_alpha': PBRS_ALPHA,
     'pbrs_gamma': PBRS_GAMMA,
+    'pbrs_blend': PBRS_BLEND,
 }
 
 
