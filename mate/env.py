@@ -674,7 +674,12 @@ class TorchMultiAgentTracking:
         discriminant = linear.square() - quadratic * constant
         root = (-linear - discriminant.clamp_min(0.0).sqrt()) / quadratic.clamp_min(1e-12)
 
-        initially_overlapping = constant < -epsilon
+        # Allow outward escape (linear > 0) or strictly-convex tangential escape out of
+        # float32 contact rounding; still block inward motion, standing still while
+        # overlapping, or tangential motion that remains embedded inside the obstacle.
+        initially_overlapping = (constant < -epsilon) & (
+            (linear < 0.0) | ((linear <= 0.0) & (constant + quadratic <= epsilon))
+        )
         touching_and_approaching = (constant <= epsilon) & (linear < 0.0)
         enters_during_step = (
             (quadratic > 1e-12)
@@ -730,7 +735,13 @@ class TorchMultiAgentTracking:
         )
 
         pos = self.camera_location.clone()
-        vel = desired_steps.clone()
+        target_pos = pos + desired_steps
+        clamped_target = target_pos.clamp(-boundary, boundary)
+        vel = clamped_target - pos
+        overflow = torch.linalg.vector_norm(target_pos - clamped_target, dim=-1)
+        step_scale = max(float(self.config.camera_step_size), 1e-6)
+        agent_boundary_overflow = (overflow / step_scale).clamp(0.0, 1.0)
+        agent_boundary_crossing = agent_boundary_overflow > tolerance
         stopped = torch.zeros(batch, cameras, device=self.device, dtype=torch.bool)
         elapsed = torch.zeros(batch, device=self.device, dtype=self.dtype)
 
@@ -822,12 +833,7 @@ class TorchMultiAgentTracking:
                 first_collision_time,
             )
 
-        clamped = pos.clamp(-boundary, boundary)
-        self.camera_location = clamped
-        overflow = torch.linalg.vector_norm(pos - clamped, dim=-1)
-        step_scale = max(float(self.config.camera_step_size), 1e-6)
-        agent_boundary_overflow = (overflow / step_scale).clamp(0.0, 1.0)
-        agent_boundary_crossing = agent_boundary_overflow > tolerance
+        self.camera_location = pos.clamp(-boundary, boundary)
 
         agent_collision = agent_obstacle_hit | agent_pair_hit
         return {

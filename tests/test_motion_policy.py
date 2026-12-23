@@ -323,6 +323,79 @@ class SweptCollisionTests(unittest.TestCase):
         self.assertFalse(bool(result['collision'][0]))
         self.assertTrue(torch.allclose(self.env.camera_location[0, 0], torch.tensor([20.0, 0.0])))
 
+    def test_obstacle_contact_allows_outward_escape_but_blocks_inward_or_stuck(self) -> None:
+        self.env.obstacle_location.fill_(5000.0)
+        self.env.obstacle_radius.zero_()
+        self.env.obstacle_location[0, 0] = torch.tensor([0.0, 0.0])
+        self.env.obstacle_radius[0, 0] = 96.0
+        contact_radius = 96.0 + float(self.env.config.camera_radius)
+
+        # Diagonal approach stops cleanly on the obstacle surface.
+        positions = self.positions()
+        diag = (contact_radius + 8.0) / (2.0 ** 0.5)
+        positions[0, 0] = torch.tensor([-diag, -diag])
+        set_camera_positions(self.env, positions)
+        steps = torch.zeros_like(positions)
+        steps[0, 0] = torch.tensor([10.0, 10.0])
+        hit = self.env._move_cameras(steps)
+        self.assertTrue(bool(hit['agent_collision_obstacle'][0, 0]))
+
+        # Explicitly simulate float32 micro-overlap (constant ~ -0.004 < -1e-7).
+        overlap_r = contact_radius - 1.5e-5
+        positions[0, 0] = torch.tensor([-overlap_r, 0.0])
+        set_camera_positions(self.env, positions)
+
+        # Moving inward while overlapping remains blocked.
+        steps.zero_()
+        steps[0, 0] = torch.tensor([10.0, 0.0])
+        inward = self.env._move_cameras(steps)
+        self.assertTrue(bool(inward['agent_collision_obstacle'][0, 0]))
+        self.assertTrue(torch.allclose(self.env.camera_location[0, 0], positions[0, 0]))
+
+        # Standing still while overlapping remains blocked.
+        steps.zero_()
+        still = self.env._move_cameras(steps)
+        self.assertTrue(bool(still['agent_collision_obstacle'][0, 0]))
+        self.assertTrue(torch.allclose(self.env.camera_location[0, 0], positions[0, 0]))
+
+        # Moving outward escapes cleanly by the full commanded step.
+        steps.zero_()
+        steps[0, 0] = torch.tensor([-10.0, 0.0])
+        escape = self.env._move_cameras(steps)
+        self.assertFalse(bool(escape['agent_collision_obstacle'][0, 0]))
+        expected = positions[0, 0] + torch.tensor([-10.0, 0.0])
+        self.assertTrue(torch.allclose(self.env.camera_location[0, 0], expected, atol=1e-4))
+        self.assertGreater(float(torch.linalg.vector_norm(self.env.camera_location[0, 0])) - contact_radius, 9.9)
+
+    def test_boundary_clamp_does_not_push_camera_into_near_wall_obstacle(self) -> None:
+        boundary = TERRAIN_SIZE - float(self.env.config.camera_radius)
+        obs_center = torch.tensor([-900.0, -270.0])
+        obs_radius = 95.0
+        contact_radius = obs_radius + float(self.env.config.camera_radius)
+
+        self.env.obstacle_location.fill_(5000.0)
+        self.env.obstacle_radius.zero_()
+        self.env.obstacle_location[0, 0] = obs_center
+        self.env.obstacle_radius[0, 0] = obs_radius
+
+        positions = self.positions()
+        positions[0, 0] = torch.tensor([-boundary, -148.0])
+        set_camera_positions(self.env, positions)
+
+        steps = torch.zeros_like(positions)
+        steps[0, 0] = torch.tensor([-16.0, -10.0])
+        hit = self.env._move_cameras(steps)
+        self.assertTrue(bool(hit['boundary_crossing'][0]))
+        self.assertTrue(bool(hit['agent_collision_obstacle'][0, 0]))
+        dist = float(torch.linalg.vector_norm(self.env.camera_location[0, 0] - obs_center))
+        self.assertGreaterEqual(dist, contact_radius - 1e-3)
+
+        # Next step commanding away from both the obstacle and wall escapes cleanly.
+        steps.zero_()
+        steps[0, 0] = torch.tensor([10.0, 10.0])
+        escape = self.env._move_cameras(steps)
+        self.assertFalse(bool(escape['agent_collision_obstacle'][0, 0]))
+
     def test_target_passes_under_camera_without_obstruction(self) -> None:
         positions = self.positions()
         positions[0, 0] = torch.tensor([0.0, 0.0])
