@@ -1,0 +1,61 @@
+# Random-spawn mobile UAV variant of MATE-4v8-9-mobile:
+# UAV initial positions are sampled uniformly across [-800, 800]^2 instead of 4 fixed
+# corners, removing the pre-assigned quadrant symmetry prior and doubling the value of
+# inter-UAV communication & de-duplication while keeping single-target tracking physics
+# (R in [325, 650], min_viewing_angle=45, safety_sense_range=400, Psi_m=40) identical.
+name: MultiAgentTracking(4v8, 9, Mobile-RandSpawn)
+max_episode_steps: 600
+# Paper Table I: Psi_m = 40 (the derived value from _default_checking_step would be 61 here).
+checking_step: 40
+num_cargoes_per_target: 50
+high_capacity_target_split: 0
+abnormal_probability: 1.0
+targets_start_with_cargoes: false
+bounty_factor: 1.0
+shuffle_entities: false
+reward_type: dense
+
+camera:
+  location_random_range:
+    - [ -800,  800, -800,  800 ]
+    - [ -800,  800, -800,  800 ]
+    - [ -800,  800, -800,  800 ]
+    - [ -800,  800, -800,  800 ]
+
+  min_viewing_angle: 45.0
+  max_sight_range: 650.0
+  safety_sense_range: 400.0
+  rotation_step: 20.0
+  zooming_step: 2.5
+  radius: 40.0
+
+target:
+  location_random_range:
+    - [ -200,  200, -200,  200 ]
+    - [ -200,  200, -200,  200 ]
+    - [ -200,  200, -200,  200 ]
+    - [ -200,  200, -200,  200 ]
+    - [ -200,  200, -200,  200 ]
+    - [ -200,  200, -200,  200 ]
+    - [ -200,  200, -200,  200 ]
+    - [ -200,  200, -200,  200 ]
+
+  step_size: 20.0
+  sight_range: 500.0
+
+obstacle:
+  location_random_range:
+    - [  200,  800,  200,  800 ]
+    - [  200,  800, -800, -200 ]
+    - [ -800, -200, -800, -200 ]
+    - [ -800, -200,  200,  800 ]
+
+    - [  900,  900, -500,  500 ]
+    - [ -500,  500,  900,  900 ]
+    - [ -900, -900, -500,  500 ]
+    - [ -500,  500, -900, -900 ]
+
+    - [ -200,  200, -200,  200 ]
+
+  radius_random_range: [ 25.0, 100.0 ]
+  transmittance: 0.0
