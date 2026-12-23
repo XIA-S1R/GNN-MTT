@@ -122,6 +122,10 @@ class TorchMultiCamera:
         # safety cost is *not* shaped or reduced here -- it stays per agent, so one agent's
         # contact cannot be averaged into everybody's reward.
         task_rewards = self.auxiliary_rewards(info['task_reward'], self.num_cameras, info)
+        if 'agent_task_reward' in info:
+            task_rewards = task_rewards + (
+                info['agent_task_reward'] - info['task_reward'].unsqueeze(-1)
+            )
         safety_costs = info.get('agent_safety_cost')
         if safety_costs is None:
             safety_costs = torch.zeros_like(task_rewards)

@@ -881,6 +881,52 @@ class OptimizationEquivalenceTests(unittest.TestCase):
         self.assertAlmostEqual(float(pub[0, 0, -1]), 0.5, places=6)
         self.assertEqual(float(pub[0, 1, -1]), 0.0)
 
+    def test_task_local_weight_conserves_team_mean_and_credits_coverers(self) -> None:
+        env_team = TorchMultiAgentTracking(
+            'MATE-4v8-9-mobile.yaml', num_envs=1, device='cpu', seed=23, auto_reset=False,
+            task_local_weight=0.0, tracking_base_reward=0.8, tracking_progress_reward=0.8,
+            task_completion_bonus=15.0,
+        )
+        env_local = TorchMultiAgentTracking(
+            'MATE-4v8-9-mobile.yaml', num_envs=1, device='cpu', seed=23, auto_reset=False,
+            task_local_weight=0.7, tracking_base_reward=0.8, tracking_progress_reward=0.8,
+            task_completion_bonus=15.0,
+        )
+        for env in (env_team, env_local):
+            env.reset()
+            env.obstacle_location.fill_(5000.0)
+            env.obstacle_radius.zero_()
+            env.camera_location[0] = torch.tensor(
+                [[0.0, 0.0], [400.0, 0.0], [400.0, 40.0], [-700.0, -700.0]]
+            )
+            env.camera_orientation[0] = torch.tensor([0.0, 0.0, 0.0, 180.0])
+            env.camera_viewing_angle[0].fill_(45.0)
+            env.camera_sight_range[0].fill_(650.0)
+            env.target_location[0].fill_(-900.0)
+            env.target_location[0, 0] = torch.tensor([200.0, 0.0])  # covered by UAV 0 alone
+            env.target_location[0, 1] = torch.tensor([600.0, 0.0])  # covered by UAV 1 & UAV 2
+            env.active_tracking_tasks[0].zero_()
+            env.active_tracking_tasks[0, :2] = True
+            env.consecutive_tracked_steps[0].zero_()
+
+        zero_cam = torch.zeros(1, 4, 4)
+        zero_tgt = torch.zeros(1, 8, 2)
+        _, _, _, info_team = env_team.step((zero_cam, zero_tgt))
+        _, _, _, info_local = env_local.step((zero_cam, zero_tgt))
+
+        # Exact equivalence when task_local_weight=0.0
+        at_team = info_team['agent_task_reward'][0]
+        self.assertTrue(torch.allclose(at_team, info_team['task_reward'][0].expand(4)))
+
+        # Exact team-mean conservation when task_local_weight=0.7
+        at_local = info_local['agent_task_reward'][0]
+        self.assertAlmostEqual(float(at_local.mean()), float(info_local['task_reward'][0]), places=5)
+        self.assertAlmostEqual(float(info_local['task_reward'][0]), float(info_team['task_reward'][0]), places=5)
+        # Solo coverer (UAV 0) > shared coverers (UAV 1 == UAV 2) > idle (UAV 3)
+        self.assertGreater(float(at_local[0]), float(at_local[1]))
+        self.assertAlmostEqual(float(at_local[1]), float(at_local[2]), places=6)
+        self.assertGreater(float(at_local[1]), float(at_local[3]))
+
 
 if __name__ == '__main__':
     unittest.main()

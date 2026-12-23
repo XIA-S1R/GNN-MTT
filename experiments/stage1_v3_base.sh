@@ -230,8 +230,43 @@ case "$PHASE" in
       --clearance-safe-margin 50.0
     )
     ;;
+  v5_p0)
+    ITERS="${ITERS:-1200}"
+    HIDDEN_DIM="${HIDDEN_DIM:-128}"
+    CRITIC_TASK_HIDDEN_DIM="${CRITIC_TASK_HIDDEN_DIM:-256}"
+    CRITIC_COST_HIDDEN_DIM="${CRITIC_COST_HIDDEN_DIM:-128}"
+    LR_START="${LR_START:-1e-3}"
+    LR_END="${LR_END:-2e-4}"
+    ENTROPY_DECAY="${ENTROPY_DECAY:-500}"
+    SAFETY_LAMBDA_MIN="${SAFETY_LAMBDA_MIN:-0.25}"
+    BONUS="${BONUS:-15.0}"
+    TASK_LOCAL_WEIGHT="${TASK_LOCAL_WEIGHT:-0.7}"
+    RUN_NAME="v5-stage1-p0-${RUN_TAG}-${ITERS}iter-seed${SEED}"
+    extra_safety_args+=(
+      --action-head-mode factorized
+      --tracking-base-reward 0.8
+      --tracking-progress-reward 0.8
+      --task-local-weight "$TASK_LOCAL_WEIGHT"
+      --safety-budget 0.05
+      --safety-pid-kp 2.0
+      --safety-pid-ki 0.2
+      --safety-pid-kd 2.0
+      --safety-pid-ema 0.8
+      --safety-lambda-init 1.0
+      --safety-lambda-min "$SAFETY_LAMBDA_MIN"
+      --safety-lambda-max 8.0
+      --safety-warmup-iterations 30
+      --soft-cost-weight 1.0
+      --boundary-overflow-cost 0.8
+      --collision-stick-cost 0.25
+      --clearance-cost-weight 0.10
+      --clearance-cost-weight-end 0.02
+      --clearance-decay-iterations 800
+      --clearance-safe-margin 50.0
+    )
+    ;;
   *)
-    echo "Unknown STAGE1_PHASE=$PHASE (expected v4a_entity, v4a_full, v4b_pid, full, quarantine, v4_harvest_ft, v4_harvest_full, v4_pbrs, or v4_pbrs_anneal)" >&2
+    echo "Unknown STAGE1_PHASE=$PHASE (expected v4a_entity, v4a_full, v4b_pid, full, quarantine, v4_harvest_ft, v4_harvest_full, v4_pbrs, v4_pbrs_anneal, or v5_p0)" >&2
     exit 1
     ;;
 esac
@@ -252,8 +287,9 @@ ENTROPY_DECAY="${ENTROPY_DECAY:-400}"
 FREEZE_ITERS="${FREEZE_ITERS:-30}"
 BONUS="${BONUS:-3.0}"
 
+CONFIG="${CONFIG:-MATE-4v8-9-mobile.yaml}"
 exec "$PYTHON_BIN" -u -m mate.algorithms.train \
-  --config MATE-4v8-9-mobile.yaml \
+  --config "$CONFIG" \
   --num-envs 16 \
   --steps 600 \
   --iterations "$ITERS" \

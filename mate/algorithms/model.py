@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Optional, Tuple
 
 import torch
@@ -397,8 +398,9 @@ class EntityCentricEncoder(nn.Module):
             nn.Linear(self.embed_dim, self.embed_dim),
             nn.ReLU(),
         )
+        target_token_dim = consts.TARGET_STATE_DIM_PUBLIC + 8
         self.target_attn = _EntityCrossAttention(
-            self.embed_dim, consts.TARGET_STATE_DIM_PUBLIC, self.embed_dim, num_heads=num_heads
+            self.embed_dim, target_token_dim, self.embed_dim, num_heads=num_heads
         )
         self.obstacle_attn = _EntityCrossAttention(
             self.embed_dim, 9, self.embed_dim, num_heads=num_heads
@@ -407,15 +409,55 @@ class EntityCentricEncoder(nn.Module):
             self.embed_dim, consts.CAMERA_STATE_DIM_PUBLIC, self.embed_dim, num_heads=num_heads
         )
         nearest_dim = self.embed_dim // 2
+        self.primary_target_proj = nn.Sequential(
+            nn.Linear(target_token_dim, nearest_dim),
+            nn.ReLU(),
+        )
         self.nearest_obs_proj = nn.Sequential(
             nn.Linear(9, nearest_dim),
             nn.ReLU(),
         )
-        fusion_dim = 4 * self.embed_dim + nearest_dim
+        fusion_dim = 4 * self.embed_dim + 2 * nearest_dim
         self.fusion = nn.Sequential(
             nn.Linear(fusion_dim, self.hidden_dim),
             nn.ReLU(),
         )
+
+    @staticmethod
+    def _build_target_tokens(
+        target_raw_tokens: torch.Tensor, camera_private: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        dx_phys = target_raw_tokens[..., 0] * consts.TERRAIN_WIDTH
+        dy_phys = target_raw_tokens[..., 1] * consts.TERRAIN_WIDTH
+        dist_phys = (dx_phys.square() + dy_phys.square()).clamp_min(1e-12).sqrt()
+        ux = dx_phys / dist_phys.clamp_min(1e-6)
+        uy = dy_phys / dist_phys.clamp_min(1e-6)
+
+        dir_x = camera_private[:, 3:4] * consts.TERRAIN_WIDTH
+        dir_y = camera_private[:, 4:5] * consts.TERRAIN_WIDTH
+        sight_range = (dir_x.square() + dir_y.square()).clamp_min(1e-12).sqrt()
+        cam_ux = dir_x / sight_range.clamp_min(1e-6)
+        cam_uy = dir_y / sight_range.clamp_min(1e-6)
+
+        cos_err = ux * cam_ux + uy * cam_uy
+        sin_err = cam_ux * uy - cam_uy * ux
+        safe_cos = torch.where(
+            (sin_err.abs() < 1e-6) & (cos_err.abs() < 1e-6), torch.ones_like(cos_err), cos_err
+        )
+        fov_deg = (camera_private[:, 5:6] + 1.0) * (0.5 * consts.MAX_CAMERA_VIEWING_ANGLE)
+        half_fov_rad = (fov_deg * (math.pi / 360.0)).clamp_min(1e-3)
+        cone_edge = (torch.atan2(sin_err, safe_cos).abs() / half_fov_rad).clamp(0.0, 2.0)
+
+        dist_norm = (dist_phys / 650.0).clamp(0.0, 3.0)
+        range_margin = ((sight_range - dist_phys) / 650.0).clamp(-1.0, 1.0)
+        is_active_bool = target_raw_tokens[..., 4] > 0.0
+        prog = ((target_raw_tokens[..., 5] + 1.0) * 0.5).clamp(0.0, 1.0)
+        active_prog = is_active_bool.to(target_raw_tokens.dtype) * prog
+
+        geo = torch.stack(
+            (ux, uy, dist_norm, range_margin, cos_err, sin_err, cone_edge, active_prog), dim=-1
+        )
+        return torch.cat((target_raw_tokens, geo), dim=-1), dist_norm, prog, is_active_bool
 
     @staticmethod
     def _build_collision_tokens(
@@ -461,14 +503,27 @@ class EntityCentricEncoder(nn.Module):
         camera_private = x[:, s1:s2]
         self_emb = self.self_mlp(torch.cat((preserved[:, 4:], camera_private), dim=-1))
 
+        row_idx = torch.arange(batch, device=x.device)
         if self.num_targets > 0:
             target_raw = x[:, s2:s3].view(batch, self.num_targets, consts.TARGET_STATE_DIM_PUBLIC + 1)
-            target_tokens = target_raw[..., :-1]
             target_mask = target_raw[..., -1] > 0.5
+            target_tokens, t_dist_norm, t_prog, t_is_active = self._build_target_tokens(
+                target_raw[..., :-1], camera_private
+            )
+            target_ctx = self.target_attn(self_emb, target_tokens, target_mask)
+            active_mask = target_mask & t_is_active
+            priority = (2.0 + 1.5 * t_prog - t_dist_norm).masked_fill(~active_mask, -1e9)
+            primary_idx = priority.argmax(dim=-1)
+            primary_token = target_tokens[row_idx, primary_idx]
+            has_active = active_mask.any(dim=-1, keepdim=True).to(x.dtype)
+            primary_target_emb = self.primary_target_proj(primary_token) * has_active
         else:
-            target_tokens = x.new_zeros(batch, 0, consts.TARGET_STATE_DIM_PUBLIC)
-            target_mask = x.new_zeros(batch, 0, dtype=torch.bool)
-        target_ctx = self.target_attn(self_emb, target_tokens, target_mask)
+            target_ctx = self.target_attn(
+                self_emb,
+                x.new_zeros(batch, 0, consts.TARGET_STATE_DIM_PUBLIC + 8),
+                x.new_zeros(batch, 0, dtype=torch.bool),
+            )
+            primary_target_emb = x.new_zeros(batch, self.embed_dim // 2)
 
         if self.num_cameras > 0:
             cam_raw = x[:, s4:s5].view(batch, self.num_cameras, consts.CAMERA_STATE_DIM_PUBLIC + 1)
@@ -508,7 +563,6 @@ class EntityCentricEncoder(nn.Module):
 
             masked_gap = hazard_gap.masked_fill(~hazard_mask, 1e9)
             nearest_idx = masked_gap.argmin(dim=-1)
-            row_idx = torch.arange(batch, device=x.device)
             nearest_token = hazard_tokens[row_idx, nearest_idx]
             has_hazard = hazard_mask.any(dim=-1, keepdim=True).to(x.dtype)
             nearest_obs_emb = self.nearest_obs_proj(nearest_token) * has_hazard
@@ -519,7 +573,8 @@ class EntityCentricEncoder(nn.Module):
             nearest_obs_emb = x.new_zeros(batch, self.embed_dim // 2)
 
         fused = torch.cat(
-            (self_emb, target_ctx, obstacle_ctx, teammate_ctx, nearest_obs_emb), dim=-1
+            (self_emb, target_ctx, primary_target_emb, obstacle_ctx, teammate_ctx, nearest_obs_emb),
+            dim=-1,
         )
         return self.fusion(fused).view(*leading, self.hidden_dim)
 
@@ -537,6 +592,7 @@ class CommunicationPolicy(nn.Module):
         key_dim: Optional[int] = None,
         gumbel_temperature: float = 1.0,
         entity_layout: Optional[Tuple[int, int, int]] = None,
+        factorized_actions: bool = True,
     ):
         super().__init__()
         if observation_dim <= 0 or hidden_dim <= 0 or gat_dim <= 0 or action_dim <= 0:
@@ -544,6 +600,18 @@ class CommunicationPolicy(nn.Module):
         self.observation_dim = int(observation_dim)
         self.hidden_dim = int(hidden_dim)
         self.action_dim = int(action_dim)
+        self.factorized_actions = bool(factorized_actions)
+        if self.factorized_actions:
+            levels = int(round(math.sqrt(self.action_dim)))
+            if levels < 2 or levels * levels != self.action_dim:
+                raise ValueError(
+                    f'factorized_actions requires a perfect-square action_dim >= 4; got {self.action_dim}.'
+                )
+            self.action_levels: Optional[int] = levels
+            head_out_dim = 2 * levels
+        else:
+            self.action_levels = None
+            head_out_dim = self.action_dim
         self.entity_layout = tuple(int(v) for v in entity_layout) if entity_layout is not None else None
 
         if self.entity_layout is not None:
@@ -569,8 +637,8 @@ class CommunicationPolicy(nn.Module):
         self.scheduler = GraphScheduler(gat_dim, temperature=gumbel_temperature)
         self.message_aggregator = MaskedSelfAttention(hidden_dim, key_dim)
         feature_dim = 2 * hidden_dim
-        self.policy_head = nn.Linear(feature_dim, action_dim)
-        self.movement_head = nn.Linear(feature_dim, action_dim)
+        self.policy_head = nn.Linear(feature_dim, head_out_dim)
+        self.movement_head = nn.Linear(feature_dim, head_out_dim)
         # No value heads: the actor is a pure decentralised policy. Everything the critic
         # needs lives in ``CentralizedCritic``, which shares zero parameters with this module,
         # so no value gradient can ever reach the encoder / graph scheduler.
@@ -661,29 +729,64 @@ class CommunicationPolicy(nn.Module):
         *,
         actions: Optional[torch.Tensor] = None,
         deterministic: bool = False,
+        factorized_levels: Optional[int] = None,
     ):
-        log_probs = F.log_softmax(logits, dim=-1)
-        if actions is None:
-            if deterministic:
-                actions = logits.argmax(dim=-1)
+        if factorized_levels is not None:
+            raw0, raw1 = logits.split(factorized_levels, dim=-1)
+            lp0 = F.log_softmax(raw0, dim=-1)
+            lp1 = F.log_softmax(raw1, dim=-1)
+            if actions is None:
+                if deterministic:
+                    idx0 = lp0.argmax(dim=-1)
+                    idx1 = lp1.argmax(dim=-1)
+                else:
+                    tiny = torch.finfo(logits.dtype).tiny
+                    n0 = torch.empty_like(lp0).exponential_().clamp_min(tiny)
+                    n1 = torch.empty_like(lp1).exponential_().clamp_min(tiny)
+                    idx0 = (lp0 - n0.log()).argmax(dim=-1)
+                    idx1 = (lp1 - n1.log()).argmax(dim=-1)
+                actions = idx0 + factorized_levels * idx1
             else:
-                exp_noise = torch.empty_like(logits).exponential_().clamp_min(
-                    torch.finfo(logits.dtype).tiny
-                )
-                actions = (logits - exp_noise.log()).argmax(dim=-1)
+                actions = actions.to(device=logits.device, dtype=torch.int64)
+                if actions.shape != logits.shape[:-1]:
+                    raise ValueError(
+                        f'actions must have shape {tuple(logits.shape[:-1])}, '
+                        f'got {tuple(actions.shape)}.'
+                    )
+                idx0 = actions.remainder(factorized_levels)
+                idx1 = actions.div(factorized_levels, rounding_mode='floor')
+            g0 = lp0.gather(-1, idx0.unsqueeze(-1)).squeeze(-1)
+            g1 = lp1.gather(-1, idx1.unsqueeze(-1)).squeeze(-1)
+            gathered = g0 + g1
+            fmin = torch.finfo(logits.dtype).min
+            ent0 = -(lp0.exp() * lp0.clamp_min(fmin)).sum(dim=-1)
+            ent1 = -(lp1.exp() * lp1.clamp_min(fmin)).sum(dim=-1)
+            entropies = ent0 + ent1
+            joint_logits = (lp1.unsqueeze(-1) + lp0.unsqueeze(-2)).flatten(-2)
         else:
-            actions = actions.to(device=logits.device, dtype=torch.int64)
-            if actions.shape != logits.shape[:-1]:
-                raise ValueError(
-                    f'actions must have shape {tuple(logits.shape[:-1])}, '
-                    f'got {tuple(actions.shape)}.'
-                )
-        gathered = log_probs.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+            log_probs = F.log_softmax(logits, dim=-1)
+            if actions is None:
+                if deterministic:
+                    actions = logits.argmax(dim=-1)
+                else:
+                    exp_noise = torch.empty_like(logits).exponential_().clamp_min(
+                        torch.finfo(logits.dtype).tiny
+                    )
+                    actions = (logits - exp_noise.log()).argmax(dim=-1)
+            else:
+                actions = actions.to(device=logits.device, dtype=torch.int64)
+                if actions.shape != logits.shape[:-1]:
+                    raise ValueError(
+                        f'actions must have shape {tuple(logits.shape[:-1])}, '
+                        f'got {tuple(actions.shape)}.'
+                    )
+            gathered = log_probs.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+            probs = log_probs.exp()
+            safe_log_probs = log_probs.clamp_min(torch.finfo(logits.dtype).min)
+            entropies = -(probs * safe_log_probs).sum(dim=-1)
+            joint_logits = logits
         log_prob_pan_zoom, log_prob_movement = gathered.unbind(dim=-1)
         log_prob = log_prob_pan_zoom + log_prob_movement
-        probs = log_probs.exp()
-        safe_log_probs = log_probs.clamp_min(torch.finfo(logits.dtype).min)
-        entropies = -(probs * safe_log_probs).sum(dim=-1)
         entropy_pan_zoom, entropy_movement = entropies.unbind(dim=-1)
         entropy = entropy_pan_zoom + entropy_movement
         agents = graph.size(-1)
@@ -701,6 +804,7 @@ class CommunicationPolicy(nn.Module):
             entropy_pan_zoom,
             entropy_movement,
             graph_density,
+            joint_logits,
         )
 
     def forward(
@@ -737,7 +841,10 @@ class CommunicationPolicy(nn.Module):
             entropy_pan_zoom,
             entropy_movement,
             graph_density,
-        ) = self._decode_distributions(logits, graph, deterministic=deterministic)
+            joint_logits,
+        ) = self._decode_distributions(
+            logits, graph, deterministic=deterministic, factorized_levels=self.action_levels
+        )
         return PolicyOutput(
             action=action,
             log_prob=log_prob,
@@ -754,7 +861,7 @@ class CommunicationPolicy(nn.Module):
             hidden=next_hidden,
             graph_features=graph_features,
             gumbel_noise=gumbel_noise,
-            logits=logits,
+            logits=joint_logits,
             edge_prob_mean=edge_prob_mean,
         )
 
@@ -792,7 +899,10 @@ class CommunicationPolicy(nn.Module):
             entropy_pan_zoom,
             entropy_movement,
             graph_density,
-        ) = self._decode_distributions(logits, graph, actions=actions)
+            joint_logits,
+        ) = self._decode_distributions(
+            logits, graph, actions=actions, factorized_levels=self.action_levels
+        )
         return PolicyOutput(
             action=actions,
             log_prob=log_prob,
@@ -809,7 +919,7 @@ class CommunicationPolicy(nn.Module):
             hidden=next_hidden,
             graph_features=graph_features,
             gumbel_noise=gumbel_noise,
-            logits=logits,
+            logits=joint_logits,
             edge_prob_mean=edge_prob_mean,
         )
 
@@ -914,8 +1024,12 @@ class CommunicationPolicy(nn.Module):
             entropy_pan_zoom,
             entropy_movement,
             graph_density,
+            joint_logits,
         ) = self._decode_distributions(
-            logits, graph, actions=actions.reshape(flat_batch, agents, 2)
+            logits,
+            graph,
+            actions=actions.reshape(flat_batch, agents, 2),
+            factorized_levels=self.action_levels,
         )
         return PolicyOutput(
             action=flat_actions.view(steps, batch, agents, 2),
@@ -933,7 +1047,7 @@ class CommunicationPolicy(nn.Module):
             hidden=hidden_seq,
             graph_features=graph_features.view(steps, batch, agents, -1),
             gumbel_noise=flat_noise.view(steps, batch, agents * (agents - 1), 2),
-            logits=logits.view(steps, batch, agents, 2, self.action_dim),
+            logits=joint_logits.view(steps, batch, agents, 2, self.action_dim),
             edge_prob_mean=edge_prob_mean.view(steps, batch),
         )
 
@@ -1002,6 +1116,17 @@ class CentralizedCritic(nn.Module):
             state_layers.append(nn.ReLU())
         self.state_encoder = nn.Sequential(*state_layers)
         self.task_gru = nn.GRU(self.task_hidden_dim, self.task_hidden_dim)
+        # Independent per-agent local encoder for V_task(s, o_i): shares ZERO parameters
+        # with V_cost so large task gradients can never leak into the safety value branch.
+        self.task_obs_encoder = nn.Sequential(
+            nn.LayerNorm(self.observation_dim),
+            nn.Linear(self.observation_dim, self.cost_hidden_dim),
+            nn.ReLU(),
+        )
+        self.task_fusion = nn.Sequential(
+            nn.Linear(self.task_hidden_dim + self.cost_hidden_dim, self.task_hidden_dim),
+            nn.ReLU(),
+        )
         self.task_head = nn.Linear(self.task_hidden_dim, 1)
 
         self.observation_encoder = nn.Sequential(
@@ -1076,7 +1201,11 @@ class CentralizedCritic(nn.Module):
         )
         cost_hidden = cost_next.squeeze(0).view(batch, agents, self.cost_hidden_dim)
 
-        task_value = self.task_head(task_hidden).unsqueeze(1).expand(-1, agents, -1)
+        task_local = self.task_obs_encoder(observation)
+        task_feat = self.task_fusion(
+            torch.cat((task_hidden.unsqueeze(1).expand(-1, agents, -1), task_local), dim=-1)
+        )
+        task_value = self.task_head(task_feat)
         cost_value = self.cost_head(cost_hidden)
         return CriticOutput(
             value=torch.cat((task_value, cost_value), dim=-1),
@@ -1162,7 +1291,11 @@ class CentralizedCritic(nn.Module):
             step_resets=step_resets,
         ).view(steps, batch, agents, self.cost_hidden_dim)
 
-        task_value = self.task_head(task_seq).unsqueeze(2).expand(-1, -1, agents, -1)
+        task_local = self.task_obs_encoder(observations)
+        task_feat = self.task_fusion(
+            torch.cat((task_seq.unsqueeze(2).expand(-1, -1, agents, -1), task_local), dim=-1)
+        )
+        task_value = self.task_head(task_feat)
         cost_value = self.cost_head(cost_seq)
         return CriticOutput(
             value=torch.cat((task_value, cost_value), dim=-1),

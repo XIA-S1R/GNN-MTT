@@ -36,6 +36,7 @@ from mate.env import (
     PBRS_GAMMA,
     PBRS_REWARD,
     TASK_COMPLETION_BONUS,
+    TASK_LOCAL_WEIGHT,
     TRACKING_BASE_REWARD,
     TRACKING_PROGRESS_REWARD,
 )
@@ -57,6 +58,7 @@ SAFETY_DEFAULTS = {
     'pbrs_alpha': PBRS_ALPHA,
     'pbrs_gamma': PBRS_GAMMA,
     'pbrs_blend': PBRS_BLEND,
+    'task_local_weight': TASK_LOCAL_WEIGHT,
 }
 
 
@@ -98,11 +100,17 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
         if "gat.proj_value.weight" in policy_state
         else int(run_args.get("gat_dim", 256))
     )
+    factorized_actions = (
+        int(policy_state["policy_head.weight"].shape[0]) != 25
+        if "policy_head.weight" in policy_state
+        else (run_args.get("action_head_mode", "joint") == "factorized")
+    )
     policy = CommunicationPolicy(
         env.observation_dim,
         hidden_dim=hidden_dim,
         gat_dim=gat_dim,
         entity_layout=entity_layout,
+        factorized_actions=factorized_actions,
     ).to(device)
     policy.load_state_dict(policy_state)
     graph_mode = run_args.get("graph_mode", "learned")

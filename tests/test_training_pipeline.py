@@ -429,9 +429,9 @@ class SplitHeadTests(unittest.TestCase):
         output.value[..., 0].sum().backward()
         self.assertGreater(total_grad(critic.task_head.weight), 0.0)
         self.assertEqual(total_grad(critic.cost_head.weight), 0.0)
-        # V_task is a team value: identical for every agent of the same environment.
+        # V_task(s, o_i) is agent-conditioned (Plan A) while remaining gradient-isolated from V_cost.
         task_values = output.value[..., 0]
-        self.assertTrue(
+        self.assertFalse(
             torch.allclose(task_values, task_values.mean(dim=-1, keepdim=True).expand_as(task_values))
         )
 
@@ -818,7 +818,7 @@ class SplitHeadTests(unittest.TestCase):
         raw_logits = torch.tensor([[1.2, -0.5, 0.3, -1.8, 0.8], [-0.4, 1.5, -0.9, 0.2, 0.0]])
         logits = raw_logits.view(1, 1, 2, 5).expand(20_000, 1, 2, 5).clone()
         graph = torch.zeros(20_000, 1, 1)
-        actions, _, _, _, _, _, _, _ = CommunicationPolicy._decode_distributions(
+        actions, _, _, _, _, _, _, _, _ = CommunicationPolicy._decode_distributions(
             logits, graph, deterministic=False
         )
         for head in (0, 1):
@@ -1111,6 +1111,118 @@ class SplitHeadTests(unittest.TestCase):
         stats = trainer.train_iteration(4)
         for key, value in stats.items():
             self.assertTrue(torch.isfinite(torch.tensor(float(value))), f'Non-finite metric {key}={value}')
+
+    def test_factorized_action_heads_parity_logits_and_legacy_joint(self) -> None:
+        torch.manual_seed(41)
+        config = load_config('MATE-4v8-9-mobile.yaml', max_episode_steps=8)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=11)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        policy = CommunicationPolicy(
+            env.observation_dim, hidden_dim=32, gat_dim=32, action_dim=25,
+            entity_layout=layout, factorized_actions=True,
+        )
+        self.assertEqual(policy.policy_head.out_features, 10)
+        self.assertEqual(policy.movement_head.out_features, 10)
+
+        steps, batch, agents = 4, 2, env.num_cameras
+        obs_seq = torch.randn(steps, batch, agents, env.observation_dim)
+        # Keep visibility flags valid and zero-padded slots clean.
+        init_h = policy.initial_hidden(batch, agents)
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[2, 1] = True
+
+        # Step-by-step rollout & exact joint 25-dim Categorical parity
+        h = init_h
+        prev_d = torch.zeros(batch, dtype=torch.bool)
+        acts, noises, step_lp_cam, step_lp_mov, step_ent_cam, step_ent_mov = [], [], [], [], [], []
+        for t in range(steps):
+            out = policy(obs_seq[t], h, reset_mask=prev_d, deterministic=False)
+            self.assertEqual(tuple(out.logits.shape), (batch, agents, 2, 25))
+            cat = torch.distributions.Categorical(logits=out.logits)
+            self.assertTrue(torch.allclose(cat.entropy()[..., 0], out.entropy_pan_zoom, atol=1e-5))
+            self.assertTrue(torch.allclose(cat.entropy()[..., 1], out.entropy_movement, atol=1e-5))
+            self.assertTrue(torch.allclose(cat.log_prob(out.action)[..., 0], out.log_prob_pan_zoom, atol=1e-5))
+            self.assertTrue(torch.allclose(cat.log_prob(out.action)[..., 1], out.log_prob_movement, atol=1e-5))
+            acts.append(out.action)
+            noises.append(out.gumbel_noise)
+            step_lp_cam.append(out.log_prob_pan_zoom)
+            step_lp_mov.append(out.log_prob_movement)
+            step_ent_cam.append(out.entropy_pan_zoom)
+            step_ent_mov.append(out.entropy_movement)
+            h = out.next_hidden
+            prev_d = dones[t]
+
+        seq_out = policy.evaluate_actions_sequence(
+            obs_seq, torch.stack(acts), init_h, dones=dones, gumbel_noise=torch.stack(noises)
+        )
+        self.assertTrue(torch.allclose(seq_out.log_prob_pan_zoom, torch.stack(step_lp_cam), atol=1e-5))
+        self.assertTrue(torch.allclose(seq_out.log_prob_movement, torch.stack(step_lp_mov), atol=1e-5))
+        self.assertTrue(torch.allclose(seq_out.entropy_pan_zoom, torch.stack(step_ent_cam), atol=1e-5))
+        self.assertTrue(torch.allclose(seq_out.entropy_movement, torch.stack(step_ent_mov), atol=1e-5))
+
+        # Legacy joint 25+25 head compatibility
+        legacy = CommunicationPolicy(
+            env.observation_dim, hidden_dim=32, gat_dim=32, action_dim=25,
+            entity_layout=layout, factorized_actions=False,
+        )
+        self.assertEqual(legacy.policy_head.out_features, 25)
+        self.assertEqual(legacy.movement_head.out_features, 25)
+        legacy_out = legacy(obs_seq[0], init_h, deterministic=True)
+        self.assertEqual(tuple(legacy_out.logits.shape), (batch, agents, 2, 25))
+
+    def test_entity_target_polar_features_and_active_primary_bypass(self) -> None:
+        from mate import constants as consts
+        from mate.algorithms.model import EntityCentricEncoder
+
+        torch.manual_seed(53)
+        enc = EntityCentricEncoder(4, 8, 9, hidden_dim=128)
+        s0, s1, s2, s3, s4, s5 = consts.camera_observation_indices(4, 8, 9)
+        obs = torch.zeros(2, 4, enc.observation_dim)
+        # Set camera optical axis along +x (scaled) and FOV=45 deg.
+        obs[..., s1 + 3] = 650.0 / consts.TERRAIN_WIDTH
+        obs[..., s1 + 4] = 0.0
+        obs[..., s1 + 5] = (45.0 / (0.5 * consts.MAX_CAMERA_VIEWING_ANGLE)) - 1.0
+        # Zero-visible forward and backward pass stays strictly finite (no atan2/sqrt NaN).
+        obs.requires_grad_(True)
+        out_empty = enc(obs)
+        self.assertTrue(torch.isfinite(out_empty).all())
+        out_empty.sum().backward()
+        self.assertTrue(torch.isfinite(obs.grad).all())
+
+        # Inactive (completed) target must not alter the active primary target bypass.
+        base_obs = obs.detach().clone()
+        t_view = base_obs[..., s2:s3].view(2, 4, 8, consts.TARGET_STATE_DIM_PUBLIC + 1)
+        t_view[:, :, 0, 0] = 300.0 / consts.TERRAIN_WIDTH
+        t_view[:, :, 0, 1] = 100.0 / consts.TERRAIN_WIDTH
+        t_view[:, :, 0, 4] = 1.0  # active
+        t_view[:, :, 0, 5] = 0.5  # prog = 0.75
+        t_view[:, :, 0, 6] = 1.0  # visible
+        # Check _build_target_tokens signed angle: +y relative to +x camera axis => sin_err > 0.
+        cam_priv = base_obs[..., s1:s2].reshape(-1, consts.CAMERA_STATE_DIM_PRIVATE)
+        t_tok, _, _, is_act = enc._build_target_tokens(
+            t_view[..., :-1].reshape(-1, 8, consts.TARGET_STATE_DIM_PUBLIC), cam_priv
+        )
+        self.assertEqual(t_tok.shape[-1], consts.TARGET_STATE_DIM_PUBLIC + 8)
+        self.assertGreater(float(t_tok[0, 0, consts.TARGET_STATE_DIM_PUBLIC + 5]), 0.0)
+        self.assertTrue(bool(is_act[0, 0]))
+        self.assertFalse(bool(is_act[0, 1]))
+
+        # Make target 1 visible & completed (inactive): primary target index stays target 0.
+        obs_with_done = base_obs.clone()
+        t_done = obs_with_done[..., s2:s3].view(2, 4, 8, consts.TARGET_STATE_DIM_PUBLIC + 1)
+        t_done[:, :, 1, 0] = 100.0 / consts.TERRAIN_WIDTH
+        t_done[:, :, 1, 4] = -1.0  # inactive
+        t_done[:, :, 1, 5] = 1.0
+        t_done[:, :, 1, 6] = 1.0   # visible
+        self.assertTrue(torch.isfinite(enc(obs_with_done)).all())
+
+        # Permutation invariance over targets (swap slot 0 and slot 3).
+        perm_obs = base_obs.clone()
+        tp = perm_obs[..., s2:s3].view(2, 4, 8, consts.TARGET_STATE_DIM_PUBLIC + 1)
+        tmp = tp[:, :, 0].clone()
+        tp[:, :, 0] = tp[:, :, 3]
+        tp[:, :, 3] = tmp
+        self.assertTrue(torch.allclose(enc(base_obs), enc(perm_obs), atol=1e-5))
 
 
 if __name__ == '__main__':

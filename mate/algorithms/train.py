@@ -28,6 +28,7 @@ from mate.env import (
     PBRS_GAMMA,
     PBRS_REWARD,
     TASK_COMPLETION_BONUS,
+    TASK_LOCAL_WEIGHT,
     TRACKING_BASE_REWARD,
     TRACKING_PROGRESS_REWARD,
 )
@@ -425,6 +426,18 @@ def main() -> None:
         help='quadratic progress reward weight w_2 in (w_0 + w_2 * rho^2) * exp(-eps*(N-1))',
     )
     parser.add_argument(
+        '--task-local-weight',
+        type=float,
+        default=TASK_LOCAL_WEIGHT,
+        help='blend weight alpha in [0, 1] for per-agent conserved task attribution (0=pure team, 1=pure local)',
+    )
+    parser.add_argument(
+        '--action-head-mode',
+        choices=('factorized', 'joint'),
+        default='factorized',
+        help='actor discrete head parameterisation: 4x5 factorized heads or legacy 25+25 joint heads',
+    )
+    parser.add_argument(
         '--pbrs-reward',
         action='store_true',
         default=PBRS_REWARD,
@@ -668,7 +681,10 @@ def main() -> None:
         'pbrs_alpha': args.pbrs_alpha,
         'pbrs_gamma': args.pbrs_gamma,
         'pbrs_blend': PBRS_BLEND,
+        'task_local_weight': args.task_local_weight,
     }
+    if not 0.0 <= args.task_local_weight <= 1.0:
+        parser.error('task-local-weight must be in [0, 1].')
     if not 0.0 <= args.pbrs_gamma <= 1.0:
         parser.error('pbrs-gamma must be in [0, 1].')
     if args.pbrs_anneal_start < 0 or args.pbrs_anneal_end < 0:
@@ -713,6 +729,7 @@ def main() -> None:
         gat_dim=256,
         action_dim=25,
         entity_layout=entity_layout,
+        factorized_actions=(args.action_head_mode == 'factorized'),
     ).to(device)
     trainer = PPOTrainer(
         policy,

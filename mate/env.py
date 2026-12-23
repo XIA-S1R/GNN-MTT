@@ -34,6 +34,7 @@ PBRS_BONUS = 40.0
 PBRS_ALPHA = 0.5
 PBRS_GAMMA = 0.99
 PBRS_BLEND = 1.0
+TASK_LOCAL_WEIGHT = 0.0
 # Per-agent safety costs (never averaged across the team before the policy sees them).
 # Collisions no longer terminate the episode, so the *event* pulse has to be small
 # relative to the per-step task reward (~2 per step for 4 cameras); otherwise
@@ -102,6 +103,7 @@ class TorchMultiAgentTracking:
         pbrs_alpha: Optional[float] = None,
         pbrs_gamma: Optional[float] = None,
         pbrs_blend: Optional[float] = None,
+        task_local_weight: Optional[float] = None,
         compute_target_obs: bool = True,
         **kwargs,
     ) -> None:
@@ -176,6 +178,10 @@ class TorchMultiAgentTracking:
             PBRS_BLEND if pbrs_blend is None else pbrs_blend,
             'pbrs_blend',
         )
+        self.task_local_weight = _unit_interval(
+            TASK_LOCAL_WEIGHT if task_local_weight is None else task_local_weight,
+            'task_local_weight',
+        )
 
         cfg = self.config
         self.num_cameras = cfg.num_cameras
@@ -249,6 +255,7 @@ class TorchMultiAgentTracking:
         self.attempt_budget_steps = zeros(batch, dt=torch.int64)
         self.total_task_attempts = zeros(batch, dt=torch.int64)
         self.successful_task_count = zeros(batch, dt=torch.int64)
+        self._last_agent_local_task_reward = zeros(batch, num_c)
 
 
         self.camera_target_view_mask = zeros(batch, num_c, num_t, dt=torch.bool)
@@ -500,6 +507,17 @@ class TorchMultiAgentTracking:
         # Contacts no longer block goal bookkeeping: the episode keeps running.
         punish = self._assign_goals(None)
         dense_reward = camera_rewards + punish
+        if self.task_local_weight > 0.0:
+            local_dense = (
+                float(self.num_cameras) * self._last_agent_local_task_reward
+                + punish.unsqueeze(-1)
+            )
+            blended_dense = (
+                (1.0 - self.task_local_weight) * dense_reward.unsqueeze(-1)
+                + self.task_local_weight * local_dense
+            )
+        else:
+            blended_dense = dense_reward.unsqueeze(-1).expand(-1, self.num_cameras)
         if use_pbrs:
             # Compute Phi(s_{t+1}) before auto_reset overwrites done_rows so truncated
             # episodes do not emit a spurious -Phi(s_T) drop on the final step.
@@ -508,10 +526,16 @@ class TorchMultiAgentTracking:
             pbrs_term = self.pbrs_bonus * delta_succ + self.pbrs_gamma * phi_next - phi_prev
             if self.pbrs_blend >= 1.0:
                 task_reward = pbrs_term
+                agent_task_reward = pbrs_term.unsqueeze(-1).expand(-1, self.num_cameras)
             else:
                 task_reward = (1.0 - self.pbrs_blend) * dense_reward + self.pbrs_blend * pbrs_term
+                agent_task_reward = (
+                    (1.0 - self.pbrs_blend) * blended_dense
+                    + self.pbrs_blend * pbrs_term.unsqueeze(-1)
+                )
         else:
             task_reward = dense_reward
+            agent_task_reward = blended_dense
         safety = self._compute_safety_costs(collision_info)
         agent_safety_cost = safety['agent_safety_cost']
         # Team-level net aggregation, kept only for the legacy ``raw_reward`` interface; the
@@ -536,6 +560,7 @@ class TorchMultiAgentTracking:
         info: Dict[str, Any] = {
             'raw_reward': team_reward,
             'task_reward': task_reward,
+            'agent_task_reward': agent_task_reward,
             'collision_penalty': collision_penalty,
             'collision': collision_info['collision'],
             'collision_obstacle': collision_info['collision_obstacle'],
@@ -1056,7 +1081,12 @@ class TorchMultiAgentTracking:
             threshold_reached, torch.zeros_like(self.current_tracked_steps), self.current_tracked_steps
         )
         self.successful_task_count += threshold_reached.sum(dim=-1).to(torch.int64)
-        completion_bonus = self.task_completion_bonus * threshold_reached.sum(dim=-1).to(self.dtype)
+        completion_bonus_per_target = self.task_completion_bonus * threshold_reached.to(self.dtype)
+        completion_bonus = completion_bonus_per_target.sum(dim=-1)
+        per_coverer_val = (decay + completion_bonus_per_target) / num_covering.clamp_min(1.0)
+        self._last_agent_local_task_reward = (
+            self.camera_target_view_mask.to(self.dtype) * per_coverer_val.unsqueeze(1)
+        ).sum(dim=-1)
         return camera_rewards + completion_bonus
 
 
