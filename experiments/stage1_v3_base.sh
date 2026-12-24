@@ -242,6 +242,7 @@ case "$PHASE" in
     SAFETY_LAMBDA_INIT="${SAFETY_LAMBDA_INIT:-1.5}"
     SAFETY_LAMBDA_MIN="${SAFETY_LAMBDA_MIN:-0.5}"
     COLLISION_HIT_COST="${COLLISION_HIT_COST:-0.5}"
+    CLEARANCE_COST_WEIGHT_END="${CLEARANCE_COST_WEIGHT_END:-0.02}"
     BONUS="${BONUS:-15.0}"
     TASK_LOCAL_WEIGHT="${TASK_LOCAL_WEIGHT:-0.7}"
     HIDE_OBS_PROGRESS="${HIDE_OBS_PROGRESS:-0}"
@@ -265,7 +266,7 @@ case "$PHASE" in
       --collision-hit-cost "$COLLISION_HIT_COST"
       --collision-stick-cost 0.25
       --clearance-cost-weight 0.10
-      --clearance-cost-weight-end 0.02
+      --clearance-cost-weight-end "$CLEARANCE_COST_WEIGHT_END"
       --clearance-decay-iterations 800
       --clearance-safe-margin 50.0
     )

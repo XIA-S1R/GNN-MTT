@@ -337,11 +337,19 @@ v4a（`EntityCentricEncoder`）在 250 轮将碰障率 `step_rate` 从 `0.423` �
 
 在环境中硬编码“丢锁瞬间广播 `(lost_pos, vel_dir, tracked_steps)`”并作为 `handoff_token` 喂入 `EntityCentricEncoder`。虽易于学习且不依赖观测端 $\Psi/\Psi_m$，但会直接架空 `GraphScheduler` 与 `GATv2` 的核心可学习通信贡献，仅保留为可选的强先验工程对照。
 
-### 12.4 为什么当前暂不做
+### 12.4 正交配套升级（与方案 A 互补、可独立或叠加启用）：目标世界坐标 + 4-head `MaskedSelfAttention`（已于 2026-12-24 实施）
+
+方案 A 解决的是“稀疏断边后的跨步记忆（时间维度）”，而以下两项零手工协议改动解决的是“跨机坐标系对齐与多邻居消息不混叠（空间与聚合维度）”，两者目标不同、完全不互斥，可按需独立启用或直接叠加：
+
+1. **目标归一化世界坐标 `(abs_x, abs_y)`**：在 `EntityCentricEncoder._build_target_tokens()` 中，由本机局部观测直接算出 `(x_i + dx, y_i + dy) / TERRAIN_SIZE` 拼入目标 token（零额外信息量、零目标 ID、保持置换不变性）。各机眼中的同一物理目标天然对齐到共享世界坐标系，显著降低跨机防抢单去重与接力定位的隐式坐标转换负担。
+2. **多头 `MaskedSelfAttention`（4-head）**：将当前单头硬掩码注意力升级为 4 头，避免高连边密度下多队友绝对位置线性平均相互抵消，使不同头可自然分工（如分别聚焦抢单冲突的近邻队友与空洞补位/快速散开方向），几乎不增加参数或推理耗时。
+
+### 12.5 为什么当前暂不做
 
 1. **当前首要阻塞项在安全与随机出生主表**：`v5_p0` 已在新物理下打通 `0.816`，现阶段优先在 `MATE-4v8-9-mobile-rand.yaml` 上压低轻擦撞障次数（`hits: 1.24–1.66 → < 0.2`），并跑齐现有架构下的 `learned` vs `zero` vs `full` 与去观测端 $\Psi/\Psi_m$ 基线。
 2. **未加稀疏预算前瞬时消息尚未成为瓶颈**：`eval_tracklet_auction_5x5.py` 消融表明当前场景下通信最大收益来自实时去重分工，在开启 `--comm-budget` 强稀疏压缩前无需提前增加架构复杂度。
 
-### 12.5 什么条件下重启
+### 12.6 什么条件下重启
 
 - 进入 `MATE-4v8-9-mobile-rand.yaml` 的 Stage 2/3 **稀疏通信预算实验**（`--comm-budget 0.2–0.35`）后，若观察到低密度下策略因“断边即遗忘队友信息”导致 `succ` 或 `ovl` 显著劣于 `full` 图，则立即启用**方案 A（Pulse-and-Hold Memory）**，并在回放中验证稀疏脉冲与记忆缓释的涌现效果。
+- **已于 2026-12-24 实施**（对应 `rand-noprog` 后的 Linear Probe 实证结果：未见目标世界坐标 `R² ≈ 0`、队友质心 `R² = 0.20`、冲突判定增益仅 `+1.1%`）：目标 token 已扩至 `16` 维（含 `(abs_x, abs_y)`），`MaskedSelfAttention` 已升级为 4-head（`out_proj`, `bias=False`），正进入 `v5-stage1-p0-rand-noprog-orth-r1-1200iter-seed0` 验证；后续进入强稀疏预算时可直接与方案 A 叠加使用。

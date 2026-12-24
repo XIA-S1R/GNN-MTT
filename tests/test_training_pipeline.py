@@ -390,6 +390,38 @@ class G2ANetAggregationTests(unittest.TestCase):
         self.assertIsNotNone(aggregator.key.weight.grad)
         self.assertGreater(float(aggregator.key.weight.grad.abs().sum()), 0.0)
 
+    def test_multihead_masked_self_attention_properties(self) -> None:
+        torch.manual_seed(7)
+        aggregator = MaskedSelfAttention(16, key_features=16, num_heads=4)
+        self.assertEqual(aggregator.num_heads, 4)
+        self.assertIsNone(aggregator.out_proj.bias)
+
+        # Isolated agent receives exact zero message and bounded non-zero edge gradient.
+        hidden = torch.randn(2, 4, 16, requires_grad=True)
+        graph_zero = torch.zeros(2, 4, 4, requires_grad=True)
+        msg_zero = aggregator(hidden, graph_zero)
+        self.assertTrue(torch.allclose(msg_zero, torch.zeros_like(msg_zero)))
+        msg_zero.sum().backward()
+        self.assertIsNotNone(graph_zero.grad)
+        self.assertLess(float(graph_zero.grad.abs().max()), 1e2)
+        self.assertGreater(float(graph_zero.grad.abs().sum()), 0.0)
+
+        # Single incoming edge keeps non-zero gradients across q/k/v/out_proj.
+        aggregator.zero_grad()
+        graph_one = torch.zeros(2, 4, 4)
+        graph_one[:, 0, 1] = 1.0
+        msg_one = aggregator(hidden.detach(), graph_one)
+        self.assertGreater(float(msg_one.abs().sum()), 0.0)
+        msg_one.sum().backward()
+        for layer in (aggregator.query, aggregator.key, aggregator.value, aggregator.out_proj):
+            self.assertIsNotNone(layer.weight.grad)
+            self.assertGreater(float(layer.weight.grad.abs().sum()), 0.0)
+
+        # Scale invariance across different agent counts (agents=6).
+        msg_6 = aggregator(torch.randn(1, 6, 16), torch.ones(1, 6, 6) - torch.eye(6).unsqueeze(0))
+        self.assertEqual(tuple(msg_6.shape), (1, 6, 16))
+        self.assertTrue(torch.isfinite(msg_6).all())
+
 
 class SplitHeadTests(unittest.TestCase):
     """The two policy heads and the two critic outputs are credited independently."""
@@ -1202,10 +1234,41 @@ class SplitHeadTests(unittest.TestCase):
         t_tok, _, _, is_act = enc._build_target_tokens(
             t_view[..., :-1].reshape(-1, 8, consts.TARGET_STATE_DIM_PUBLIC), cam_priv
         )
-        self.assertEqual(t_tok.shape[-1], consts.TARGET_STATE_DIM_PUBLIC + 8)
+        self.assertEqual(t_tok.shape[-1], consts.TARGET_STATE_DIM_PUBLIC + 10)
         self.assertGreater(float(t_tok[0, 0, consts.TARGET_STATE_DIM_PUBLIC + 5]), 0.0)
         self.assertTrue(bool(is_act[0, 0]))
         self.assertFalse(bool(is_act[0, 1]))
+
+        # Cross-camera agreement on normalized world coordinates (abs_x, abs_y):
+        # camera 0 at (100, -50) sees target at world (400, 150) => dx=+300, dy=+200;
+        # camera 1 at (600, 250) sees the SAME world target => dx=-200, dy=-100.
+        wc_obs = torch.zeros(1, 2, enc.observation_dim)
+        wc_obs[0, 0, s1 + 0] = 100.0 / consts.TERRAIN_WIDTH
+        wc_obs[0, 0, s1 + 1] = -50.0 / consts.TERRAIN_WIDTH
+        wc_obs[0, 0, s1 + 3] = 650.0 / consts.TERRAIN_WIDTH
+        wc_obs[0, 0, s1 + 5] = (45.0 / (0.5 * consts.MAX_CAMERA_VIEWING_ANGLE)) - 1.0
+        wc_obs[0, 1, s1 + 0] = 600.0 / consts.TERRAIN_WIDTH
+        wc_obs[0, 1, s1 + 1] = 250.0 / consts.TERRAIN_WIDTH
+        wc_obs[0, 1, s1 + 3] = -650.0 / consts.TERRAIN_WIDTH
+        wc_obs[0, 1, s1 + 5] = (45.0 / (0.5 * consts.MAX_CAMERA_VIEWING_ANGLE)) - 1.0
+        wc_t = wc_obs[..., s2:s3].view(1, 2, 8, consts.TARGET_STATE_DIM_PUBLIC + 1)
+        wc_t[0, 0, 0, 0] = 300.0 / consts.TERRAIN_WIDTH
+        wc_t[0, 0, 0, 1] = 200.0 / consts.TERRAIN_WIDTH
+        wc_t[0, 0, 0, 4] = 1.0
+        wc_t[0, 0, 0, 6] = 1.0
+        wc_t[0, 1, 0, 0] = -200.0 / consts.TERRAIN_WIDTH
+        wc_t[0, 1, 0, 1] = -100.0 / consts.TERRAIN_WIDTH
+        wc_t[0, 1, 0, 4] = 1.0
+        wc_t[0, 1, 0, 6] = 1.0
+        wc_tok, _, _, _ = enc._build_target_tokens(
+            wc_t[..., :-1].reshape(-1, 8, consts.TARGET_STATE_DIM_PUBLIC),
+            wc_obs[..., s1:s2].reshape(-1, consts.CAMERA_STATE_DIM_PRIVATE),
+        )
+        abs_xy_0 = wc_tok[0, 0, consts.TARGET_STATE_DIM_PUBLIC + 8 : consts.TARGET_STATE_DIM_PUBLIC + 10]
+        abs_xy_1 = wc_tok[1, 0, consts.TARGET_STATE_DIM_PUBLIC + 8 : consts.TARGET_STATE_DIM_PUBLIC + 10]
+        self.assertAlmostEqual(float(abs_xy_0[0]), 400.0 / consts.TERRAIN_SIZE, places=5)
+        self.assertAlmostEqual(float(abs_xy_0[1]), 150.0 / consts.TERRAIN_SIZE, places=5)
+        self.assertTrue(torch.allclose(abs_xy_0, abs_xy_1, atol=1e-5))
 
         # Make target 1 visible & completed (inactive): primary target index stays target 0.
         obs_with_done = base_obs.clone()

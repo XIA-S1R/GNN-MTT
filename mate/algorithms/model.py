@@ -271,7 +271,7 @@ class GraphScheduler(nn.Module):
 
 
 class MaskedSelfAttention(nn.Module):
-    """G2ANet Eq. (9): hard-masked attention over the communication graph, no renormalisation.
+    """G2ANet Eq. (9): multi-head hard-masked attention over the communication graph, no renormalisation.
 
     ``attention = softmax_j(scores) * g_ij`` with the diagonal pushed to ``-inf`` before the
     softmax. Dividing by the gated normaliser is deliberately avoided:
@@ -283,37 +283,71 @@ class MaskedSelfAttention(nn.Module):
     * a second normalisation collapses a single-neighbour message to weight 1 and removes the
       query/key gradients entirely.
 
-    With plain ``soft_weights * graph`` the message is exactly zero for an isolated agent, the
-    weights sum to at most 1 for any neighbourhood size, and ``d m_i / d g_ij = c_ij v_j`` stays
-    finite and non-zero for every topology.
+    With plain ``soft_weights * graph`` and a bias-free output projection, the message is
+    exactly zero for an isolated agent, weights per head sum to at most 1 for any
+    neighbourhood size, and ``d m_i / d g_ij`` stays finite and non-zero for every topology.
+    Using multiple heads keeps spatial vectors from different teammates from cancelling under a
+    single global weighted average.
     """
 
-    def __init__(self, hidden_features: int, key_features: Optional[int] = None):
+    def __init__(self, hidden_features: int, key_features: Optional[int] = None, num_heads: int = 4):
         super().__init__()
         key_features = hidden_features if key_features is None else key_features
+        hidden_features = int(hidden_features)
+        key_features = int(key_features)
+        num_heads = int(num_heads)
+        if num_heads < 1:
+            raise ValueError(f'num_heads must be >= 1; got {num_heads}.')
+        if hidden_features % num_heads != 0 or key_features % num_heads != 0:
+            raise ValueError(
+                f'hidden_features ({hidden_features}) and key_features ({key_features}) '
+                f'must be divisible by num_heads ({num_heads}).'
+            )
+        self.hidden_features = hidden_features
+        self.key_features = key_features
+        self.num_heads = num_heads
+        self.head_key_dim = key_features // num_heads
+        self.head_val_dim = hidden_features // num_heads
         self.query = nn.Linear(hidden_features, key_features, bias=False)
         self.key = nn.Linear(hidden_features, key_features, bias=False)
         self.value = nn.Linear(hidden_features, hidden_features, bias=False)
-        self.key_features = key_features
+        self.out_proj = nn.Linear(hidden_features, hidden_features, bias=False)
         self._eye_cache: dict = {}
 
     def forward(self, hidden: torch.Tensor, graph: torch.Tensor) -> torch.Tensor:
-        agents = hidden.size(1)
+        batch, agents, _ = hidden.shape
         if agents <= 1:
             return torch.zeros_like(hidden)
-        query = self.query(hidden)
-        key = self.key(hidden)
-        value = self.value(hidden)
-        scores = torch.matmul(query, key.transpose(-1, -2)) / self.key_features**0.5
+        query = (
+            self.query(hidden)
+            .view(batch, agents, self.num_heads, self.head_key_dim)
+            .transpose(1, 2)
+        )
+        key = (
+            self.key(hidden)
+            .view(batch, agents, self.num_heads, self.head_key_dim)
+            .transpose(1, 2)
+        )
+        value = (
+            self.value(hidden)
+            .view(batch, agents, self.num_heads, self.head_val_dim)
+            .transpose(1, 2)
+        )
+        scores = torch.matmul(query, key.transpose(-1, -2)) / (self.head_key_dim ** 0.5)
         eye_key = (agents, scores.device)
         eye = self._eye_cache.get(eye_key)
         if eye is None:
-            eye = torch.eye(agents, device=scores.device, dtype=torch.bool).unsqueeze(0)
+            eye = torch.eye(agents, device=scores.device, dtype=torch.bool).view(1, 1, agents, agents)
             self._eye_cache[eye_key] = eye
         scores = scores.masked_fill(eye, float('-inf'))
         soft_weights = torch.softmax(scores, dim=-1)
-        attention = soft_weights * graph
-        return torch.matmul(attention, value)
+        attention = soft_weights * graph.unsqueeze(1)
+        aggregated = (
+            torch.matmul(attention, value)
+            .transpose(1, 2)
+            .reshape(batch, agents, self.hidden_features)
+        )
+        return self.out_proj(aggregated)
 
 
 class _EntityCrossAttention(nn.Module):
@@ -398,7 +432,7 @@ class EntityCentricEncoder(nn.Module):
             nn.Linear(self.embed_dim, self.embed_dim),
             nn.ReLU(),
         )
-        target_token_dim = consts.TARGET_STATE_DIM_PUBLIC + 8
+        target_token_dim = consts.TARGET_STATE_DIM_PUBLIC + 10
         self.target_attn = _EntityCrossAttention(
             self.embed_dim, target_token_dim, self.embed_dim, num_heads=num_heads
         )
@@ -454,8 +488,15 @@ class EntityCentricEncoder(nn.Module):
         prog = ((target_raw_tokens[..., 5] + 1.0) * 0.5).clamp(0.0, 1.0)
         active_prog = is_active_bool.to(target_raw_tokens.dtype) * prog
 
+        # Recover normalized world coordinates from local obs only (zero target ID, zero extra info).
+        self_x_phys = camera_private[:, 0:1] * consts.TERRAIN_WIDTH
+        self_y_phys = camera_private[:, 1:2] * consts.TERRAIN_WIDTH
+        abs_x = ((self_x_phys + dx_phys) / consts.TERRAIN_SIZE).clamp(-1.0, 1.0)
+        abs_y = ((self_y_phys + dy_phys) / consts.TERRAIN_SIZE).clamp(-1.0, 1.0)
+
         geo = torch.stack(
-            (ux, uy, dist_norm, range_margin, cos_err, sin_err, cone_edge, active_prog), dim=-1
+            (ux, uy, dist_norm, range_margin, cos_err, sin_err, cone_edge, active_prog, abs_x, abs_y),
+            dim=-1,
         )
         return torch.cat((target_raw_tokens, geo), dim=-1), dist_norm, prog, is_active_bool
 
@@ -520,7 +561,7 @@ class EntityCentricEncoder(nn.Module):
         else:
             target_ctx = self.target_attn(
                 self_emb,
-                x.new_zeros(batch, 0, consts.TARGET_STATE_DIM_PUBLIC + 8),
+                x.new_zeros(batch, 0, consts.TARGET_STATE_DIM_PUBLIC + 10),
                 x.new_zeros(batch, 0, dtype=torch.bool),
             )
             primary_target_emb = x.new_zeros(batch, self.embed_dim // 2)
@@ -593,6 +634,7 @@ class CommunicationPolicy(nn.Module):
         gumbel_temperature: float = 1.0,
         entity_layout: Optional[Tuple[int, int, int]] = None,
         factorized_actions: bool = True,
+        message_heads: int = 4,
     ):
         super().__init__()
         if observation_dim <= 0 or hidden_dim <= 0 or gat_dim <= 0 or action_dim <= 0:
@@ -635,7 +677,7 @@ class CommunicationPolicy(nn.Module):
         self.gru = nn.GRU(hidden_dim, hidden_dim)
         self.gat = FullGraphAttention(hidden_dim, gat_dim)
         self.scheduler = GraphScheduler(gat_dim, temperature=gumbel_temperature)
-        self.message_aggregator = MaskedSelfAttention(hidden_dim, key_dim)
+        self.message_aggregator = MaskedSelfAttention(hidden_dim, key_dim, num_heads=message_heads)
         feature_dim = 2 * hidden_dim
         self.policy_head = nn.Linear(feature_dim, head_out_dim)
         self.movement_head = nn.Linear(feature_dim, head_out_dim)
