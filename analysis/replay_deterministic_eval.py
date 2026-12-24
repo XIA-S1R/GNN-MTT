@@ -30,6 +30,7 @@ from mate.env import (
     CLEARANCE_SAFE_MARGIN,
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
+    HIDE_OBS_PROGRESS,
     PBRS_ALPHA,
     PBRS_BLEND,
     PBRS_BONUS,
@@ -59,6 +60,7 @@ SAFETY_DEFAULTS = {
     'pbrs_gamma': PBRS_GAMMA,
     'pbrs_blend': PBRS_BLEND,
     'task_local_weight': TASK_LOCAL_WEIGHT,
+    'hide_obs_progress': HIDE_OBS_PROGRESS,
 }
 
 

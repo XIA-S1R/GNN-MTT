@@ -238,32 +238,40 @@ case "$PHASE" in
     LR_START="${LR_START:-1e-3}"
     LR_END="${LR_END:-2e-4}"
     ENTROPY_DECAY="${ENTROPY_DECAY:-500}"
-    SAFETY_LAMBDA_MIN="${SAFETY_LAMBDA_MIN:-0.25}"
+    SAFETY_BUDGET="${SAFETY_BUDGET:-0.02}"
+    SAFETY_LAMBDA_INIT="${SAFETY_LAMBDA_INIT:-1.5}"
+    SAFETY_LAMBDA_MIN="${SAFETY_LAMBDA_MIN:-0.5}"
+    COLLISION_HIT_COST="${COLLISION_HIT_COST:-0.5}"
     BONUS="${BONUS:-15.0}"
     TASK_LOCAL_WEIGHT="${TASK_LOCAL_WEIGHT:-0.7}"
+    HIDE_OBS_PROGRESS="${HIDE_OBS_PROGRESS:-0}"
     RUN_NAME="v5-stage1-p0-${RUN_TAG}-${ITERS}iter-seed${SEED}"
     extra_safety_args+=(
       --action-head-mode factorized
       --tracking-base-reward 0.8
       --tracking-progress-reward 0.8
       --task-local-weight "$TASK_LOCAL_WEIGHT"
-      --safety-budget 0.05
+      --safety-budget "$SAFETY_BUDGET"
       --safety-pid-kp 2.0
       --safety-pid-ki 0.2
       --safety-pid-kd 2.0
       --safety-pid-ema 0.8
-      --safety-lambda-init 1.0
+      --safety-lambda-init "$SAFETY_LAMBDA_INIT"
       --safety-lambda-min "$SAFETY_LAMBDA_MIN"
       --safety-lambda-max 8.0
       --safety-warmup-iterations 30
       --soft-cost-weight 1.0
       --boundary-overflow-cost 0.8
+      --collision-hit-cost "$COLLISION_HIT_COST"
       --collision-stick-cost 0.25
       --clearance-cost-weight 0.10
       --clearance-cost-weight-end 0.02
       --clearance-decay-iterations 800
       --clearance-safe-margin 50.0
     )
+    if [[ "$HIDE_OBS_PROGRESS" == "1" || "$HIDE_OBS_PROGRESS" == "true" ]]; then
+      extra_safety_args+=(--hide-obs-progress)
+    fi
     ;;
   *)
     echo "Unknown STAGE1_PHASE=$PHASE (expected v4a_entity, v4a_full, v4b_pid, full, quarantine, v4_harvest_ft, v4_harvest_full, v4_pbrs, v4_pbrs_anneal, or v5_p0)" >&2

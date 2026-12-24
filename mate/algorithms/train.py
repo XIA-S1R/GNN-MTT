@@ -22,6 +22,7 @@ from mate.env import (
     CLEARANCE_SAFE_MARGIN,
     COLLISION_HIT_COST,
     COLLISION_STICK_COST,
+    HIDE_OBS_PROGRESS,
     PBRS_ALPHA,
     PBRS_BLEND,
     PBRS_BONUS,
@@ -432,6 +433,12 @@ def main() -> None:
         help='blend weight alpha in [0, 1] for per-agent conserved task attribution (0=pure team, 1=pure local)',
     )
     parser.add_argument(
+        '--hide-obs-progress',
+        action='store_true',
+        default=HIDE_OBS_PROGRESS,
+        help='mask cumulative tracking progress (Psi/Psi_m) in actor camera observations while keeping it in critic state()',
+    )
+    parser.add_argument(
         '--action-head-mode',
         choices=('factorized', 'joint'),
         default='factorized',
@@ -682,6 +689,7 @@ def main() -> None:
         'pbrs_gamma': args.pbrs_gamma,
         'pbrs_blend': PBRS_BLEND,
         'task_local_weight': args.task_local_weight,
+        'hide_obs_progress': bool(args.hide_obs_progress),
     }
     if not 0.0 <= args.task_local_weight <= 1.0:
         parser.error('task-local-weight must be in [0, 1].')

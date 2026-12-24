@@ -35,6 +35,7 @@ PBRS_ALPHA = 0.5
 PBRS_GAMMA = 0.99
 PBRS_BLEND = 1.0
 TASK_LOCAL_WEIGHT = 0.0
+HIDE_OBS_PROGRESS = False
 # Per-agent safety costs (never averaged across the team before the policy sees them).
 # Collisions no longer terminate the episode, so the *event* pulse has to be small
 # relative to the per-step task reward (~2 per step for 4 cameras); otherwise
@@ -104,6 +105,7 @@ class TorchMultiAgentTracking:
         pbrs_gamma: Optional[float] = None,
         pbrs_blend: Optional[float] = None,
         task_local_weight: Optional[float] = None,
+        hide_obs_progress: Optional[bool] = None,
         compute_target_obs: bool = True,
         **kwargs,
     ) -> None:
@@ -181,6 +183,9 @@ class TorchMultiAgentTracking:
         self.task_local_weight = _unit_interval(
             TASK_LOCAL_WEIGHT if task_local_weight is None else task_local_weight,
             'task_local_weight',
+        )
+        self.hide_obs_progress = bool(
+            HIDE_OBS_PROGRESS if hide_obs_progress is None else hide_obs_progress
         )
 
         cfg = self.config
@@ -1217,6 +1222,14 @@ class TorchMultiAgentTracking:
             dim=-1,
         )
         target_public = self._target_states_public(sel)
+        if self.hide_obs_progress:
+            # Asymmetric CTDE: mask cumulative tracking progress (dim 5) in actor camera
+            # observations while leaving target_obs and global state() untouched so the
+            # centralised critic still sees true Psi / Psi_m. Keep dim 4 (is_active_task).
+            camera_target_public = target_public.clone()
+            camera_target_public[..., 5] = 0.0
+        else:
+            camera_target_public = target_public
 
         ones = torch.ones(batch, 1, 1, device=self.device, dtype=dtype)
         camera_flagged = torch.cat(
@@ -1225,13 +1238,16 @@ class TorchMultiAgentTracking:
         target_flagged = torch.cat(
             [target_public, ones.expand(batch, self.num_targets, 1)], dim=-1
         )
+        camera_target_flagged = torch.cat(
+            [camera_target_public, ones.expand(batch, self.num_targets, 1)], dim=-1
+        )
 
         camera_obs = torch.cat(
             [
                 self._preserved(batch, self.num_cameras, self._camera_index),
                 camera_private,
                 (
-                    target_flagged.unsqueeze(1)
+                    camera_target_flagged.unsqueeze(1)
                     * sel(self.camera_target_view_mask).unsqueeze(-1).to(dtype)
                 ).flatten(2),
                 sel(self.camera_obstacle_observations),

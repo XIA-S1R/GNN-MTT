@@ -1224,6 +1224,71 @@ class SplitHeadTests(unittest.TestCase):
         tp[:, :, 3] = tmp
         self.assertTrue(torch.allclose(enc(base_obs), enc(perm_obs), atol=1e-5))
 
+    def test_hide_obs_progress_masks_actor_obs_but_preserves_critic_state(self) -> None:
+        from mate import constants as consts
+        from mate.algorithms.model import EntityCentricEncoder
+
+        config = load_config('MATE-4v8-9-mobile-rand.yaml', max_episode_steps=4)
+        env_show = TorchMultiCamera(config, num_envs=1, device='cpu', seed=5, hide_obs_progress=False)
+        env_hide = TorchMultiCamera(config, num_envs=1, device='cpu', seed=5, hide_obs_progress=True)
+        env_show.reset()
+        env_hide.reset()
+
+        # Place target 0 directly in front of camera 0 with an active tracking task.
+        for env in (env_show, env_hide):
+            env.env.camera_location[0, 0] = torch.tensor([0.0, 0.0], dtype=env.env.dtype)
+            env.env.camera_orientation[0, 0] = 0.0
+            env.env.camera_viewing_angle[0, 0] = 45.0
+            env.env.target_location[0, 0] = torch.tensor([200.0, 0.0], dtype=env.env.dtype)
+            env.env.active_tracking_tasks[0, 0] = True
+            env.env.consecutive_tracked_steps[0, 0] = 0
+            env.env._compute_view_masks()
+
+        def observe_and_state(env):
+            cam_raw, _ = env.env._observe(None)
+            return env.observation_pipeline(cam_raw), env.state()
+
+        obs_show_0, st_show_0 = observe_and_state(env_show)
+        obs_hide_0, st_hide_0 = observe_and_state(env_hide)
+
+        for env in (env_show, env_hide):
+            env.env.consecutive_tracked_steps[0, 0] = 25
+
+        obs_show_25, st_show_25 = observe_and_state(env_show)
+        obs_hide_25, st_hide_25 = observe_and_state(env_hide)
+
+        # Visible obs with hide_obs_progress=False must change when Psi jumps 0 -> 25.
+        self.assertFalse(torch.allclose(obs_show_0, obs_show_25))
+        self.assertFalse(torch.allclose(st_show_0, st_show_25))
+
+        # With hide_obs_progress=True, camera obs is bitwise identical across Psi 0 -> 25,
+        # dim 5 stays -1.0 (scaled 0.0), dim 4 (is_active_task) stays +1.0, and state() matches.
+        self.assertTrue(torch.equal(obs_hide_0, obs_hide_25))
+        self.assertTrue(torch.equal(st_hide_0, st_show_0))
+        self.assertTrue(torch.equal(st_hide_25, st_show_25))
+        self.assertFalse(torch.allclose(st_hide_0, st_hide_25))
+
+        _, _, s2, s3, _, _ = consts.camera_observation_indices(
+            env_hide.num_cameras, env_hide.env.num_targets, env_hide.env.num_obstacles
+        )
+        t_view = obs_hide_25[..., s2:s3].view(1, env_hide.num_cameras, env_hide.env.num_targets, -1)
+        self.assertGreater(float(t_view[0, 0, 0, 6]), 0.5)   # target 0 visible to camera 0
+        self.assertAlmostEqual(float(t_view[0, 0, 0, 4]), 1.0, places=5)   # is_active_task kept
+        self.assertAlmostEqual(float(t_view[0, 0, 0, 5]), -1.0, places=5)  # progress masked to 0 -> -1
+
+        enc = EntityCentricEncoder(
+            env_hide.num_cameras,
+            env_hide.env.num_targets,
+            env_hide.env.num_obstacles,
+            hidden_dim=64,
+        )
+        enc.eval()
+        with torch.no_grad():
+            e0 = enc(obs_hide_0)
+            e25 = enc(obs_hide_25)
+        self.assertTrue(torch.isfinite(e25).all())
+        self.assertTrue(torch.equal(e0, e25))
+
 
 if __name__ == '__main__':
     unittest.main()
