@@ -1137,7 +1137,8 @@ class SplitHeadTests(unittest.TestCase):
             critic_task_mlp_layers=2,
         )
         self.assertEqual(policy.gru.hidden_size, 256)
-        self.assertEqual(policy.policy_head.in_features, 512)
+        self.assertEqual(policy.post_comm_fusion[1].in_features, 512)
+        self.assertEqual(policy.policy_head.in_features, 256)
         self.assertEqual(trainer.critic.task_gru.hidden_size, 256)
         self.assertEqual(trainer.critic.cost_gru.hidden_size, 128)
         stats = trainer.train_iteration(4)
@@ -1351,6 +1352,99 @@ class SplitHeadTests(unittest.TestCase):
             e25 = enc(obs_hide_25)
         self.assertTrue(torch.isfinite(e25).all())
         self.assertTrue(torch.equal(e0, e25))
+
+    def test_post_comm_fusion_nonlinear_interaction_and_parity(self) -> None:
+        torch.manual_seed(73)
+        config = load_config('MATE-4v8-9-mobile-rand.yaml', max_episode_steps=8)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=17, hide_obs_progress=True)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        policy = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=32,
+            gat_dim=32,
+            action_dim=25,
+            entity_layout=layout,
+            factorized_actions=True,
+        )
+
+        # 1. Second-order nonlinear interaction term between h and x must be non-zero.
+        h = torch.randn(2, 4, 32)
+        x = torch.randn(2, 4, 32)
+        z0 = torch.zeros_like(h)
+        cross_term = (
+            policy._fuse_decision_features(h, x)
+            - policy._fuse_decision_features(h, z0)
+            - policy._fuse_decision_features(z0, x)
+            + policy._fuse_decision_features(z0, z0)
+        )
+        self.assertGreater(float(cross_term.abs().max()), 1e-4)
+
+        # 2. Exact parity between step-by-step evaluate_actions and batched evaluate_actions_sequence.
+        steps, batch, agents = 5, 2, env.num_cameras
+        obs_seq = torch.randn(steps, batch, agents, env.observation_dim)
+        actions = torch.randint(0, 25, (steps, batch, agents, 2))
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[2, 0] = True
+        noise = torch.rand(steps, batch, agents * (agents - 1), 2).clamp(1e-5, 1.0 - 1e-5)
+        gumbel = -torch.log(-torch.log(noise))
+        init_h = policy.initial_hidden(batch, agents)
+
+        policy.eval()
+        with torch.no_grad():
+            seq_out = policy.evaluate_actions_sequence(
+                obs_seq, actions, init_h, dones=dones, gumbel_noise=gumbel
+            )
+            step_lp = []
+            step_h = init_h
+            for t in range(steps):
+                rm = dones[t - 1] if t > 0 else None
+                out_t = policy.evaluate_actions(
+                    obs_seq[t], actions[t], step_h, reset_mask=rm, gumbel_noise=gumbel[t]
+                )
+                step_lp.append(out_t.log_prob)
+                step_h = out_t.next_hidden
+            step_lp_t = torch.stack(step_lp, dim=0)
+        self.assertTrue(torch.allclose(seq_out.log_prob, step_lp_t, atol=1e-5))
+
+        # 3. Zero-graph mode produces exact zero message and finite non-zero gradients through fusion & GRU.
+        policy.train()
+        policy.scheduler.force_zero_graph = True
+        policy.scheduler.freeze_full_graph = False
+        policy.zero_grad()
+        out_zero = policy.evaluate_actions_sequence(
+            obs_seq, actions, init_h, dones=dones, gumbel_noise=gumbel
+        )
+        self.assertEqual(float(out_zero.message.abs().max()), 0.0)
+        self.assertTrue(torch.isfinite(out_zero.log_prob).all())
+        (-out_zero.log_prob.mean()).backward()
+        for name, param in [
+            ('policy_head', policy.policy_head.weight),
+            ('movement_head', policy.movement_head.weight),
+            ('post_comm_fusion.1', policy.post_comm_fusion[1].weight),
+            ('post_comm_fusion.3', policy.post_comm_fusion[3].weight),
+            ('gru', policy.gru.weight_ih_l0),
+        ]:
+            self.assertIsNotNone(param.grad, f'Missing grad for {name} in zero-graph mode')
+            self.assertTrue(torch.isfinite(param.grad).all(), f'Non-finite grad for {name}')
+            self.assertGreater(float(param.grad.abs().sum()), 0.0, f'Zero grad for {name}')
+
+        # 4. Full-graph mode sends non-zero gradients into fusion, message aggregator, GRU, and encoder.
+        policy.scheduler.force_zero_graph = False
+        policy.scheduler.freeze_full_graph = True
+        policy.zero_grad()
+        out_full = policy.evaluate_actions_sequence(
+            obs_seq, actions, init_h, dones=dones, gumbel_noise=gumbel
+        )
+        (-out_full.log_prob.mean()).backward()
+        for name, param in [
+            ('post_comm_fusion.1', policy.post_comm_fusion[1].weight),
+            ('message_aggregator.out_proj', policy.message_aggregator.out_proj.weight),
+            ('gru', policy.gru.weight_ih_l0),
+            ('encoder.self_mlp', policy.observation_encoder.self_mlp[0].weight),
+        ]:
+            self.assertIsNotNone(param.grad, f'Missing grad for {name} in full-graph mode')
+            self.assertTrue(torch.isfinite(param.grad).all(), f'Non-finite grad for {name}')
+            self.assertGreater(float(param.grad.abs().sum()), 0.0, f'Zero grad for {name}')
 
 
 if __name__ == '__main__':

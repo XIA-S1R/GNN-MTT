@@ -337,7 +337,7 @@ v4a（`EntityCentricEncoder`）在 250 轮将碰障率 `step_rate` 从 `0.423` �
 
 在环境中硬编码“丢锁瞬间广播 `(lost_pos, vel_dir, tracked_steps)`”并作为 `handoff_token` 喂入 `EntityCentricEncoder`。虽易于学习且不依赖观测端 $\Psi/\Psi_m$，但会直接架空 `GraphScheduler` 与 `GATv2` 的核心可学习通信贡献，仅保留为可选的强先验工程对照。
 
-### 12.4 正交配套升级（与方案 A 互补、可独立或叠加启用）：目标世界坐标 + 4-head `MaskedSelfAttention`（已于 2026-12-24 实施）
+### 12.4 正交配套升级（与方案 A 互补、可独立或叠加启用）：目标世界坐标 + 4-head `MaskedSelfAttention`（已于 2026-12-24 实施并完成 `orth-r1` 验证）
 
 方案 A 解决的是“稀疏断边后的跨步记忆（时间维度）”，而以下两项零手工协议改动解决的是“跨机坐标系对齐与多邻居消息不混叠（空间与聚合维度）”，两者目标不同、完全不互斥，可按需独立启用或直接叠加：
 
@@ -352,4 +352,42 @@ v4a（`EntityCentricEncoder`）在 250 轮将碰障率 `step_rate` 从 `0.423` �
 ### 12.6 什么条件下重启
 
 - 进入 `MATE-4v8-9-mobile-rand.yaml` 的 Stage 2/3 **稀疏通信预算实验**（`--comm-budget 0.2–0.35`）后，若观察到低密度下策略因“断边即遗忘队友信息”导致 `succ` 或 `ovl` 显著劣于 `full` 图，则立即启用**方案 A（Pulse-and-Hold Memory）**，并在回放中验证稀疏脉冲与记忆缓释的涌现效果。
-- **已于 2026-12-24 实施**（对应 `rand-noprog` 后的 Linear Probe 实证结果：未见目标世界坐标 `R² ≈ 0`、队友质心 `R² = 0.20`、冲突判定增益仅 `+1.1%`）：目标 token 已扩至 `16` 维（含 `(abs_x, abs_y)`），`MaskedSelfAttention` 已升级为 4-head（`out_proj`, `bias=False`），正进入 `v5-stage1-p0-rand-noprog-orth-r1-1200iter-seed0` 验证；后续进入强稀疏预算时可直接与方案 A 叠加使用。
+- **已于 2026-12-24 完成验证（`orth-r1`）**：`v5-stage1-p0-rand-noprog-orth-r1-1200iter-seed0` 将障碍接触步率压降 `59%`（`ag_obs: 0.0073 → 0.0030`）、单机撞障降 `32%`（`hits: 0.79 → 0.54`）、机间碰撞归零（`uav_ep = 0.000`），并打通跨机空间表征（Linear Probe #3 未见目标世界坐标 `R²: -0.057 → +0.232`, `gain=+0.268`；4-head 两两 L1 `1.291/2.0`, `TV=0.645`，无死头）。但线性动作头瓶颈（`cat(h_i, x_i)` 直连 `nn.Linear(256, 10)`，Linear Probe #5 增益仅 `+0.006`，2 层 MLP Probe #5 升至 `+0.017`）限制了 `ovl` 下降；对应 **Post-Comm 残差非线性融合层**已于 2026-12-28 移入 [Newthoughts.md](file:///c:/XIA_SIR/研二资料/matev2/Newthoughts.md) §7.12 实施验证。
+
+---
+
+## 13. 动态图规划深化与 Stage 2/3 实验规划（2026-12-28 专家复盘待实施项）
+
+基于 `orth-r1` 复盘结论，当前已练出较强的去中心化策略与多头语义通信表征，但图密度仍达 `0.890–0.942`（`learned 0.741` vs `full 0.736`），尚未给动态图规划器出“必须剪枝取舍”的考题。以下 4 项按执行依赖顺序推进：
+
+### 13.1 同底座从零训练对照规范（待 `orth-mlp-r1` 冻结最终底座后执行）
+
+为严格隔离“图通信机制”的净增益，不混入工程技巧差异，`MAPPO-NoComm` 与 `Full-Graph` 必须**完全继承**最终底座与超参（`MATE-4v8-9-mobile-rand.yaml`、`--hide-obs-progress`、16d 目标世界坐标、`EntityCentricEncoder`、128d `GRU`、4-head `MaskedSelfAttention`、完全一致的 Post-Comm 残差融合层、`4×5` 因子化动作头、`CentralizedCritic` 方案 A、`task_local_weight=0.7`、`hit=2.5, clr_end=0.05`、`1200 iter` 与同种子），**唯一允许变化的变量为图拓扑开关**：
+
+- `MAPPO-NoComm`：`--graph-mode zero`（$g_{ij} \equiv 0 \Rightarrow x_i \equiv 0$，仍保留相同 Post-Comm 残差层深度与参数量，确保公平对比）；
+- `Full-Graph`：`--graph-mode full`（$g_{ij} \equiv 1, i \neq j$，固定全连接 + 4-head 聚合）；
+- `Ours (Dynamic Graph)`：可学习 `GraphScheduler` + `--comm-budget`（及控制面轻信标版本）。
+
+### 13.2 主线 A：`4v8` 稀疏通信预算 Pareto 曲线
+
+- 开启现有 `--comm-budget 0.3 / 0.5`（配合 `--freeze-graph-iterations` / `--comm-warmup-iterations` 先在全图下育苗稳定语义，再加压剪枝）；
+- 在 `GraphScheduler` 扩展两种同密度固定拓扑对照（**`k-NN` 距离近邻图**、**`Random` 随机图**），与 `Full-Graph` 及动态图共同绘制 `succ / ovl / ag_obs` vs 通信密度 Pareto 曲线，证明动态图能选出“非最近但最关键”的跨区交接与防冲突连边；
+- 若低预算（如 `0.3`）断边后暴露跨步遗忘，立即启用 **§12.3 方案 A（Pulse-and-Hold Memory）** 并绘制 `g_ij(t)` 脉冲与 `||mem_i(t)||` 缓释双轨图。
+
+### 13.3 轻信标控制面带宽消融（回应“控制面全连接开销”审稿质疑）
+
+- **核心洞察**：无线链路上的控制面带宽只取决于每机对外广播的信标维度，而不取决于收到信标后的本地计算方式。
+- **待测架构**（主线 A 验证动态图优势后单独做消融，不与底座升级混跑）：
+  ```text
+  h_i (128d)
+    ├─ [控制面广播 8/16d] -> b_i = LayerNorm(Linear(128, 16)(h_i))
+    │                        -> 本地 FullGraphAttention(16, 64)
+    │                        -> GraphScheduler(64, hidden=64) -> g_ij
+    └─ [数据面按 g_ij 传输 128d] -> MaskedSelfAttention(128, heads=4) -> x_i
+  ```
+- **三重收益**：① 对外控制面广播压缩 **8×–16×**、零额外无线开销；② 本地仍保留 `FullGraphAttention` 提供的第三方上下文（优于纯两两 MLP）；③ 保留 `edge_mlp` 非线性逻辑切分能力（相比纯点积更不易欠拟合或饱和）。注意：`b_i` 投影层应走主学习率（或适中独立学习率），避免并入极小 `scheduler_lr=2e-4` 导致欠拟合。
+
+### 13.4 主线 B：大编队去噪扩展（`8v16`）
+
+- 新增 `MATE-8v16-9-mobile-rand.yaml`，先利用严格置换不变的 `EntityCentricEncoder + 4-head MaskedSelfAttention` 对 `4v8` 最优权重做**零样本跨规模迁移评测**（低成本检验大编队下 `Full-Graph` 是否出现注意力稀释与噪声拖累）；
+- 视零样本现象决定是否投入 GPU 做 `8v16` 微调或从零训练，放大无关队友噪声以验证硬掩码动态图相对 `Full-Graph` 的去噪优势。

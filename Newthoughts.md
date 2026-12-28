@@ -1,6 +1,6 @@
 # Newthoughts.md —— 当前代码设计与原论文的差异及设计原因
 
-> 更新：2026-12-24 · 范围：`mate/env.py`、`mate/multicamera.py`、`mate/constants.py`、`mate/wrappers.py`、`mate/algorithms/model.py`、`mate/algorithms/ppo.py`、`mate/algorithms/train.py`、`analysis/replay_deterministic_eval.py`
+> 更新：2026-12-28 · 范围：`mate/env.py`、`mate/multicamera.py`、`mate/constants.py`、`mate/wrappers.py`、`mate/algorithms/model.py`、`mate/algorithms/ppo.py`、`mate/algorithms/train.py`、`analysis/replay_deterministic_eval.py`
 > 本文档聚焦**“当前代码相对 `paper.pdf`（及原版 MATE）改动了什么、为什么要这么改”**，用于论文方法章节对齐与实验设计说明。
 > 说明：历史过渡方案（如 256 维 Actor、Dense→PBRS 退火、Actor 侧保留 $\Psi/\Psi_m$）均已按最终实证决策显式标注为历史消融或已弃用口径。
 
@@ -52,7 +52,7 @@
 | **建图前置编码器（`FullGraphAttention`）** | 无残差单头全连接 GATv1（`LeakyReLU(a_l^T W h_i + a_r^T W h_j)`） | 升级为 **GATv2 动态注意力 + 自状态残差 `self.skip`**：先 `left + right` 再过 `LeakyReLU` 并点乘 `attention` 向量，输出 `F.elu(aggregated) + self.skip(hidden)` | `mate/algorithms/model.py` |
 | **邻接矩阵自环** | 建图后强制加上单位阵对角线 `g_ii = 1` | **严格非对角矩阵**（`g_ii = 0`，无自环），`GraphScheduler` 仅预测 12 条有向跨机边 | `mate/algorithms/model.py` |
 | **MaskedSelfAttention** | 单头 + `softmax(scores) * graph / normalizer.clamp_min(1e-8)`（掩码后二次重归一化） | **4-head `MaskedSelfAttention` + 无偏置 `out_proj`**（`message_heads=4`）：先对角填 `-inf` 做 `softmax`，再直接 `soft_weights * graph`（**不做二次归一化**），避免高密度下多队友空间向量平均抵消 | `mate/algorithms/model.py` |
-| **决策头输入特征** | 仅输入聚合结果 `m_t`（128 维） | 拼接自身状态与邻居消息 **`[h_i, x_i]`**（**v5 主线采用 `--hidden-dim 128`，即 256 维**；256 维 Actor 仅保留为历史扩容消融），`h_i` 为自身 GRU 隐状态，`x_i` 为纯邻居消息 | `mate/algorithms/model.py` |
+| **决策头输入特征** | 仅输入聚合结果 `m_t`（128 维） | 拼接自身状态与邻居消息 **`[h_i, x_i]`**（`hidden_dim=128` 时为 `256` 维），经 **`post_comm_fusion` 残差非线性融合层** `z_i = h_i + MLP(LayerNorm([h_i, x_i]))`（输出 `128` 维）再送入 `policy_head` / `movement_head`（见 §7.12）；保留 `PolicyOutput.hidden` 为纯自机 `h_i`、`PolicyOutput.message` 为纯邻居 `x_i` | `mate/algorithms/model.py` |
 
 ### 为什么这么改？
 1. **消除孤立节点梯度爆炸与单邻居梯度消失**：旧版 `gated / normalizer.clamp_min(1e-8)` 在某架无人机全断边时，会把 `d m_i / d g_ij` 放大到 `~1e8`；而用 `where` 遮罩又会彻底杀死断边梯度导致边再也学不回来；二次归一化还会把单邻居权重强行拉成常数 `1`，消掉 `query/key` 梯度。去掉自环并直接做 `soft_weights * graph` 后（对齐 G2ANet Eq. 9），孤立节点输出精确为 `0`，且任何拓扑下边梯度都有界非零。
@@ -162,3 +162,8 @@
     - **目标归一化世界坐标 `(abs_x, abs_y)`**：`EntityCentricEncoder._build_target_tokens()` 由本机局部观测直接恢复 `((self_x + dx) / TERRAIN_SIZE, (self_y + dy) / TERRAIN_SIZE)`（限幅 `[-1, 1]`）追加至目标 token，维度由 `14` 扩至 **`16`**（零额外信息量、零目标 ID、严格置换不变），使跨机目标天然对齐于共享世界坐标系。
     - **4-head `MaskedSelfAttention`**：将通信聚合升级为默认 **`num_heads=4`**（`CommunicationPolicy(..., message_heads=4)`）并新增无偏置 `out_proj`（`bias=False` 严格保证孤立节点消息恒为 `0`），防止多队友空间向量在单头线性平均中相互抵消；仍不做掩码后二次归一化（对齐 G2ANet Eq. 9）。
     - **安全退火参数化**：[stage1_v3_base.sh](file:///c:/XIA_SIR/研二资料/matev2/experiments/stage1_v3_base.sh) `v5_p0` 分支新增 `CLEARANCE_COST_WEIGHT_END` 参数，便于在 `rand-noprog-orth-r1` 中联合收紧（`COLLISION_HIT_COST=3.0`, `CLEARANCE_COST_WEIGHT_END=0.05`）进一步压低 `hits`。
+12. **Post-Comm 残差非线性融合层与安全代价回调（2026-12-28）**（[model.py](file:///c:/XIA_SIR/研二资料/matev2/mate/algorithms/model.py)、[test_training_pipeline.py](file:///c:/XIA_SIR/研二资料/matev2/tests/test_training_pipeline.py)）：
+    - **实证触发（`orth-r1` 机制闭环）**：`v5-stage1-p0-rand-noprog-orth-r1-1200iter-seed0` 已证明 §12.4 打通了跨机空间表征——Linear Probe #3（未见队友所盯目标世界坐标 `R²`）从 `-0.057` 跃升至 **`+0.232`（`gain = +0.268`）**、4-head 权重两两 L1 `1.291/2.0`（`TV = 0.645`、无死头）；同时 `ag_obs` 降 `59%`（`0.0073 → 0.0030`）、`hits` 降 `32%`（`0.79 → 0.54`）、`uav_ep = 0.000`。但 `ovl` 仍停在 `17.5%`，且 Linear Probe #5 增益仅 `+0.006`（改用 2 层非线性 MLP Probe #5 后 `orth_best@920` 升至 `h=0.662 → [h,x]=0.679, gain=+0.017`；`Probe #3` 非线性增益升至 `+0.411`），直接暴露了 `cat(h_i, x_i)` 直连单层线性动作头 `nn.Linear(256, 10)`（纯加性 $W_h h_i + W_x x_i$）无法计算二阶自机-队友冲突交互的瓶颈。
+    - **结构改动**：在 `CommunicationPolicy` 中新增 `post_comm_fusion = Sequential(LayerNorm(2H), Linear(2H, H), ReLU(), Linear(H, H))` 与 `_fuse_decision_features(h, x) = h + post_comm_fusion(cat(h, x))`，`policy_head` 与 `movement_head` 输入维度相应收口为 `H`（`128`）；`PolicyOutput.hidden` 与 `PolicyOutput.message` 仍保持原始纯 `h_i` / `x_i` 以不污染诊断探针。
+    - **为什么采用残差融合**：① 保留 `h_i` 直通梯度高速路，避免拖慢早期避障与锁目标收敛；② 在 `MAPPO-NoComm`（`x_i ≡ 0`）或孤立断边节点上仍具备完全一致的网络深度与参数量，满足后续同底座严格对照规范。
+    - **安全超参回调（配合 `orth-mlp-r1` 验证）**：`orth-r1` 中 `collision_hit_cost=3.0` 使安全代价呈尖锐脉冲，拉低 `EV_cost`（`0.283 → 0.150`）并推高 `KL > 0.06`（`200 → 383/1200`）；本轮回调至 `COLLISION_HIT_COST=2.5`、保持 `CLEARANCE_COST_WEIGHT_END=0.05`，以在维持 `ag_obs ≈ 0.003` 的同时改善训练稳定性。

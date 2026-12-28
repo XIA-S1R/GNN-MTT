@@ -679,8 +679,14 @@ class CommunicationPolicy(nn.Module):
         self.scheduler = GraphScheduler(gat_dim, temperature=gumbel_temperature)
         self.message_aggregator = MaskedSelfAttention(hidden_dim, key_dim, num_heads=message_heads)
         feature_dim = 2 * hidden_dim
-        self.policy_head = nn.Linear(feature_dim, head_out_dim)
-        self.movement_head = nn.Linear(feature_dim, head_out_dim)
+        self.post_comm_fusion = nn.Sequential(
+            nn.LayerNorm(feature_dim),
+            nn.Linear(feature_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.policy_head = nn.Linear(hidden_dim, head_out_dim)
+        self.movement_head = nn.Linear(hidden_dim, head_out_dim)
         # No value heads: the actor is a pure decentralised policy. Everything the critic
         # needs lives in ``CentralizedCritic``, which shares zero parameters with this module,
         # so no value gradient can ever reach the encoder / graph scheduler.
@@ -707,6 +713,10 @@ class CommunicationPolicy(nn.Module):
         if reset_mask.ndim != 1 or reset_mask.size(0) != hidden.size(0):
             raise ValueError('reset_mask must have shape [batch] or [batch, agents].')
         return hidden.masked_fill(reset_mask[:, None, None], 0.0)
+
+    def _fuse_decision_features(self, hidden: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
+        joint_features = torch.cat((hidden, message), dim=-1)
+        return hidden + self.post_comm_fusion(joint_features)
 
     def _features(
         self,
@@ -744,13 +754,12 @@ class CommunicationPolicy(nn.Module):
         )
         message = self.message_aggregator(next_hidden, graph)
         # ``[h_i, x_i]``: the first half is the agent's own, topology-independent history, the
-        # second half is pure teammate information. With no incoming edge ``x_i`` is exactly
-        # zero, so the heads degrade to a single-agent decision instead of depending on a
-        # message that does not exist, and lambda-driven sparsification cannot silently
-        # rescale the agent's own state.
-        joint_features = torch.cat((next_hidden, message), dim=-1)
+        # second half is pure teammate information. A residual nonlinear fusion layer computes
+        # cross-agent interactions (e.g., self-vs-teammate target overlap) while preserving a
+        # direct skip path from ``h_i`` and identical depth/capacity when ``x_i == 0``.
+        decision_features = self._fuse_decision_features(next_hidden, message)
         logits = torch.stack(
-            (self.policy_head(joint_features), self.movement_head(joint_features)), dim=-2
+            (self.policy_head(decision_features), self.movement_head(decision_features)), dim=-2
         )
         value = None
         return (
@@ -1046,9 +1055,9 @@ class CommunicationPolicy(nn.Module):
             need_expected_grad=need_expected_grad,
         )
         message = self.message_aggregator(flat_hidden, graph)
-        joint_features = torch.cat((flat_hidden, message), dim=-1)
+        decision_features = self._fuse_decision_features(flat_hidden, message)
         logits = torch.stack(
-            (self.policy_head(joint_features), self.movement_head(joint_features)), dim=-2
+            (self.policy_head(decision_features), self.movement_head(decision_features)), dim=-2
         )
         value = None
         actions = torch.as_tensor(actions, device=logits.device, dtype=torch.int64)
