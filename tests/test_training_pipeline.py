@@ -5,6 +5,7 @@ import unittest
 import torch
 from torch import nn
 
+from mate.algorithms.actions import discrete_camera_actions
 from mate.algorithms.model import (
     CentralizedCritic,
     CommunicationPolicy,
@@ -1598,6 +1599,45 @@ class SplitHeadTests(unittest.TestCase):
         self.assertEqual(tuple(out8.action.shape), (1, 8, 2))
         self.assertEqual(tuple(out8.graph.shape), (1, 8, 8))
         self.assertTrue(torch.isfinite(out8.logits).all())
+
+    def test_mobile_hard_s6_config_and_rollout(self) -> None:
+        torch.manual_seed(105)
+        cfg = load_config('MATE-4v8-9-mobile-hard.yaml', max_episode_steps=8)
+        self.assertEqual(cfg.camera_max_sight_range, 450.0)
+        self.assertEqual(cfg.camera_safety_sense_range, 180.0)
+        env = TorchMultiCamera(cfg, num_envs=2, device='cpu', seed=37, hide_obs_progress=True)
+        self.assertEqual(env.num_cameras, 4)
+        self.assertEqual(env.env.num_targets, 8)
+        obs = env.reset()
+        cam_loc = env.env.camera_location
+        tgt_loc = env.env.target_location
+        self.assertLessEqual(float(cam_loc.abs().max()), 250.0 + 1e-4)
+        self.assertLessEqual(float(tgt_loc.abs().max()), 750.0 + 1e-4)
+        policy = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=32,
+            gat_dim=32,
+            action_dim=25,
+            entity_layout=(env.num_cameras, env.env.num_targets, env.env.num_obstacles),
+        )
+        policy.eval()
+        hidden = policy.initial_hidden(2, env.num_cameras)
+        for _ in range(4):
+            with torch.no_grad():
+                out = policy(obs, hidden=hidden, deterministic=True)
+            self.assertTrue(torch.isfinite(out.logits).all())
+            self.assertTrue(torch.isfinite(out.action).all())
+            env_action = discrete_camera_actions(
+                out.action[..., 0],
+                cfg.camera_rotation_step,
+                cfg.camera_zooming_step,
+                movement_actions=out.action[..., 1],
+                camera_step_size=cfg.camera_step_size,
+            )
+            obs, reward, done, info = env.step(env_action)
+            self.assertTrue(torch.isfinite(reward).all())
+            self.assertTrue(torch.isfinite(info['agent_safety_cost']).all())
+            hidden = out.next_hidden
 
 
 if __name__ == '__main__':
