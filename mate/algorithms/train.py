@@ -554,9 +554,27 @@ def main() -> None:
     )
     parser.add_argument(
         '--graph-mode',
-        choices=('learned', 'full', 'zero'),
+        choices=('learned', 'full', 'zero', 'knn', 'random'),
         default='learned',
-        help='communication topology mode: learned Gumbel scheduler, always-full graph, or zero-communication isolated policy',
+        help='communication topology mode: learned Gumbel scheduler, full graph, zero-comm, static knn, or random graph',
+    )
+    parser.add_argument(
+        '--fixed-graph-density',
+        type=float,
+        default=0.33,
+        help='target density in [0, 1] when --graph-mode is knn or random',
+    )
+    parser.add_argument(
+        '--critic-mode',
+        choices=('centralized', 'local'),
+        default='centralized',
+        help='task critic mode: centralized V_task(s, o_i) (CTDE) or local V_task(o_i) (IPPO)',
+    )
+    parser.add_argument(
+        '--comm-agg',
+        choices=('attention', 'mean'),
+        default='attention',
+        help='message aggregation mode: 4-head masked attention or uniform off-diagonal mean (CommNet)',
     )
     parser.add_argument(
         '--encoder-type',
@@ -638,6 +656,8 @@ def main() -> None:
         parser.error('eval-every must be nonnegative; eval-episodes and eval-envs must be positive.')
     if args.comm_budget is not None and not 0.0 <= args.comm_budget <= 1.0:
         parser.error('comm-budget must be a density in [0, 1].')
+    if not 0.0 <= args.fixed_graph_density <= 1.0:
+        parser.error('fixed-graph-density must be a density in [0, 1].')
     if args.comm_lambda_lr < 0 or args.comm_lambda_max < 0 or args.comm_warmup_iterations < 0:
         parser.error('comm-lambda-lr, comm-lambda-max, and comm-warmup-iterations must be nonnegative.')
     if args.scheduler_lr < 0:
@@ -738,6 +758,7 @@ def main() -> None:
         action_dim=25,
         entity_layout=entity_layout,
         factorized_actions=(args.action_head_mode == 'factorized'),
+        comm_agg=args.comm_agg,
     ).to(device)
     trainer = PPOTrainer(
         policy,
@@ -758,6 +779,7 @@ def main() -> None:
         critic_lr=args.critic_lr,
         critic_task_hidden_dim=args.critic_task_hidden_dim,
         critic_cost_hidden_dim=args.critic_cost_hidden_dim,
+        critic_mode=args.critic_mode,
         value_normalization=not args.no_value_normalization,
         safety_budget=args.safety_budget,
         safety_pid_kp=args.safety_pid_kp,
@@ -874,13 +896,21 @@ def main() -> None:
         if args.graph_mode == 'zero':
             policy.scheduler.force_zero_graph = True
             policy.scheduler.freeze_full_graph = False
+            policy.scheduler.static_mode = None
         elif args.graph_mode == 'full':
             policy.scheduler.force_zero_graph = False
             policy.scheduler.freeze_full_graph = True
+            policy.scheduler.static_mode = None
+        elif args.graph_mode in ('knn', 'random'):
+            policy.scheduler.force_zero_graph = False
+            policy.scheduler.freeze_full_graph = False
+            policy.scheduler.static_mode = args.graph_mode
+            policy.scheduler.static_density = float(args.fixed_graph_density)
         else:
             # ``iteration`` is absolute, so a resumed run unfreezes at the same point.
             policy.scheduler.force_zero_graph = False
             policy.scheduler.freeze_full_graph = iteration <= args.freeze_graph_iterations
+            policy.scheduler.static_mode = None
         if args.lr_end is not None:
             lr_progress = min((iteration - 1) / max(lr_decay_iters - 1, 1), 1.0)
             if args.lr_schedule == 'cosine':

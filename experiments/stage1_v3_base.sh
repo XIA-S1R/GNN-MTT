@@ -295,6 +295,22 @@ ENTROPY_END="${ENTROPY_END:-0.001}"
 ENTROPY_DECAY="${ENTROPY_DECAY:-400}"
 FREEZE_ITERS="${FREEZE_ITERS:-30}"
 BONUS="${BONUS:-3.0}"
+GRAPH_MODE="${GRAPH_MODE:-learned}"
+CRITIC_MODE="${CRITIC_MODE:-centralized}"
+COMM_AGG="${COMM_AGG:-attention}"
+FIXED_GRAPH_DENSITY="${FIXED_GRAPH_DENSITY:-}"
+COMM_BUDGET="${COMM_BUDGET:-}"
+COMM_WARMUP_ITERS="${COMM_WARMUP_ITERS:-}"
+extra_graph_args=()
+if [[ -n "$FIXED_GRAPH_DENSITY" ]]; then
+  extra_graph_args+=(--fixed-graph-density "$FIXED_GRAPH_DENSITY")
+fi
+if [[ -n "$COMM_BUDGET" ]]; then
+  extra_graph_args+=(--comm-budget "$COMM_BUDGET")
+fi
+if [[ -n "$COMM_WARMUP_ITERS" ]]; then
+  extra_graph_args+=(--comm-warmup-iterations "$COMM_WARMUP_ITERS")
+fi
 
 CONFIG="${CONFIG:-MATE-4v8-9-mobile.yaml}"
 exec "$PYTHON_BIN" -u -m mate.algorithms.train \
@@ -320,7 +336,9 @@ exec "$PYTHON_BIN" -u -m mate.algorithms.train \
   --boundary-overflow-cost 0.4 \
   --task-completion-bonus "$BONUS" \
   --freeze-graph-iterations "$FREEZE_ITERS" \
-  --graph-mode learned \
+  --graph-mode "$GRAPH_MODE" \
+  --critic-mode "$CRITIC_MODE" \
+  --comm-agg "$COMM_AGG" \
   --entropy-coef-start "$ENTROPY_START" \
   --entropy-coef-end "$ENTROPY_END" \
   --entropy-decay-iterations "$ENTROPY_DECAY" \
@@ -334,4 +352,5 @@ exec "$PYTHON_BIN" -u -m mate.algorithms.train \
   --swanlab-name "$RUN_NAME" \
   --output-dir "$OUTPUT_DIR" \
   "${CRITIC_LR_ARG[@]}" \
+  "${extra_graph_args[@]}" \
   "${extra_safety_args[@]}"

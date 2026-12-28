@@ -113,11 +113,14 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
         gat_dim=gat_dim,
         entity_layout=entity_layout,
         factorized_actions=factorized_actions,
+        comm_agg=run_args.get("comm_agg", "attention"),
     ).to(device)
     policy.load_state_dict(policy_state)
     graph_mode = run_args.get("graph_mode", "learned")
     policy.scheduler.force_zero_graph = graph_mode == "zero"
     policy.scheduler.freeze_full_graph = graph_mode == "full"
+    policy.scheduler.static_mode = graph_mode if graph_mode in ("knn", "random") else None
+    policy.scheduler.static_density = float(run_args.get("fixed_graph_density", 0.33))
     policy.eval()
 
     batch, agents = env.num_envs, env.num_cameras

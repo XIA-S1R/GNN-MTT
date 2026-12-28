@@ -150,6 +150,10 @@ class GraphScheduler(nn.Module):
         # - ``force_zero_graph`` short-circuits to the all-zero graph (No-Comm baseline).
         self.freeze_full_graph = False
         self.force_zero_graph = False
+        # Optional static sparse topology modes for controlled Stage 2 baselines:
+        # 'knn' (nearest spatial neighbours) or 'random' (i.i.d. Bernoulli(static_density)).
+        self.static_mode: Optional[str] = None
+        self.static_density: float = 0.5
         self._index_cache: dict = {}
         # Soft saturation guard. Zero-center before squashing so two same-sign raw logits
         # (e.g. [-26, -55]) cannot both saturate to [-c, -c] and collapse to a 0.5/0.5 tie
@@ -189,6 +193,7 @@ class GraphScheduler(nn.Module):
         gumbel_noise: Optional[torch.Tensor] = None,
         deterministic: bool = False,
         need_expected_grad: bool = True,
+        agent_positions: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch, agents, _ = graph_features.shape
         num_edges = max(agents * (agents - 1), 0)
@@ -217,6 +222,65 @@ class GraphScheduler(nn.Module):
                 gumbel_noise = gumbel_noise.to(device=graph_features.device, dtype=graph_features.dtype)
             edge_prob_mean = graph_features.new_zeros(batch)
             return graph, gumbel_noise, edge_prob_mean
+        if self.static_mode == 'knn':
+            if agent_positions is None:
+                raise ValueError('static_mode="knn" requires agent_positions [batch, agents, 2].')
+            graph = graph_features.new_zeros(batch, agents, agents)
+            if gumbel_noise is None:
+                gumbel_noise = graph_features.new_zeros(batch, num_edges, 2)
+            else:
+                if tuple(gumbel_noise.shape) != (batch, num_edges, 2):
+                    raise ValueError(
+                        f'gumbel_noise must have shape {(batch, num_edges, 2)}, '
+                        f'got {tuple(gumbel_noise.shape)}.'
+                    )
+                gumbel_noise = gumbel_noise.to(device=graph_features.device, dtype=graph_features.dtype)
+            if agents <= 1:
+                return graph, gumbel_noise, graph_features.new_zeros(batch)
+            k = max(0, min(agents - 1, int(round(float(self.static_density) * (agents - 1)))))
+            if k > 0:
+                pos = agent_positions.to(device=graph_features.device, dtype=graph_features.dtype)
+                dmat = torch.cdist(pos, pos)
+                eye = torch.eye(agents, device=graph_features.device, dtype=torch.bool).unsqueeze(0)
+                dmat = dmat.masked_fill(eye, float('inf'))
+                topk_idx = torch.topk(-dmat, k, dim=-1).indices
+                graph.scatter_(2, topk_idx, 1.0)
+            density = float(k) / float(agents - 1)
+            return graph, gumbel_noise, graph_features.new_full((batch,), density)
+        if self.static_mode == 'random':
+            p = max(0.0, min(1.0, float(self.static_density)))
+            if gumbel_noise is None:
+                gumbel_noise = self._sample_gumbel(
+                    torch.Size((batch, num_edges, 2)), graph_features
+                )
+            else:
+                if tuple(gumbel_noise.shape) != (batch, num_edges, 2):
+                    raise ValueError(
+                        f'gumbel_noise must have shape {(batch, num_edges, 2)}, '
+                        f'got {tuple(gumbel_noise.shape)}.'
+                    )
+                gumbel_noise = gumbel_noise.to(device=graph_features.device, dtype=graph_features.dtype)
+            if agents <= 1 or p <= 0.0:
+                return (
+                    graph_features.new_zeros(batch, agents, agents),
+                    gumbel_noise,
+                    graph_features.new_zeros(batch),
+                )
+            _, _, flat_idx, off_diagonal = self._off_diagonal_indices(agents, graph_features.device)
+            if p >= 1.0:
+                graph = off_diagonal.to(graph_features.dtype).unsqueeze(0).expand(batch, -1, -1)
+            else:
+                logit_p = math.log(p / (1.0 - p))
+                edge_on = ((gumbel_noise[..., 1] - gumbel_noise[..., 0]) + logit_p > 0.0).to(
+                    graph_features.dtype
+                )
+                graph = torch.zeros(
+                    batch, agents * agents, device=graph_features.device, dtype=graph_features.dtype
+                ).scatter(1, flat_idx.unsqueeze(0).expand(batch, -1), edge_on)
+                graph = graph.view(batch, agents, agents)
+            return graph, gumbel_noise, graph_features.new_full((batch,), p)
+        if self.static_mode is not None:
+            raise ValueError(f'Unsupported static_mode: {self.static_mode!r}.')
 
         row_idx, col_idx, flat_idx, _ = self._off_diagonal_indices(agents, graph_features.device)
         edge_features = torch.cat((graph_features[:, row_idx], graph_features[:, col_idx]), dim=-1)
@@ -290,8 +354,17 @@ class MaskedSelfAttention(nn.Module):
     single global weighted average.
     """
 
-    def __init__(self, hidden_features: int, key_features: Optional[int] = None, num_heads: int = 4):
+    def __init__(
+        self,
+        hidden_features: int,
+        key_features: Optional[int] = None,
+        num_heads: int = 4,
+        aggregation: str = 'attention',
+    ):
         super().__init__()
+        if aggregation not in ('attention', 'mean'):
+            raise ValueError(f"aggregation must be 'attention' or 'mean'; got {aggregation!r}.")
+        self.aggregation = aggregation
         key_features = hidden_features if key_features is None else key_features
         hidden_features = int(hidden_features)
         key_features = int(key_features)
@@ -318,29 +391,33 @@ class MaskedSelfAttention(nn.Module):
         batch, agents, _ = hidden.shape
         if agents <= 1:
             return torch.zeros_like(hidden)
-        query = (
-            self.query(hidden)
-            .view(batch, agents, self.num_heads, self.head_key_dim)
-            .transpose(1, 2)
-        )
-        key = (
-            self.key(hidden)
-            .view(batch, agents, self.num_heads, self.head_key_dim)
-            .transpose(1, 2)
-        )
+        eye_key = (agents, hidden.device)
+        eye = self._eye_cache.get(eye_key)
+        if eye is None:
+            eye = torch.eye(agents, device=hidden.device, dtype=torch.bool).view(1, 1, agents, agents)
+            self._eye_cache[eye_key] = eye
+        if self.aggregation == 'mean':
+            # CommNet baseline: uniform off-diagonal mean 1/(N-1) masked by graph.
+            soft_weights = (~eye).to(hidden.dtype) / float(agents - 1)
+        else:
+            query = (
+                self.query(hidden)
+                .view(batch, agents, self.num_heads, self.head_key_dim)
+                .transpose(1, 2)
+            )
+            key = (
+                self.key(hidden)
+                .view(batch, agents, self.num_heads, self.head_key_dim)
+                .transpose(1, 2)
+            )
+            scores = torch.matmul(query, key.transpose(-1, -2)) / (self.head_key_dim ** 0.5)
+            scores = scores.masked_fill(eye, float('-inf'))
+            soft_weights = torch.softmax(scores, dim=-1)
         value = (
             self.value(hidden)
             .view(batch, agents, self.num_heads, self.head_val_dim)
             .transpose(1, 2)
         )
-        scores = torch.matmul(query, key.transpose(-1, -2)) / (self.head_key_dim ** 0.5)
-        eye_key = (agents, scores.device)
-        eye = self._eye_cache.get(eye_key)
-        if eye is None:
-            eye = torch.eye(agents, device=scores.device, dtype=torch.bool).view(1, 1, agents, agents)
-            self._eye_cache[eye_key] = eye
-        scores = scores.masked_fill(eye, float('-inf'))
-        soft_weights = torch.softmax(scores, dim=-1)
         attention = soft_weights * graph.unsqueeze(1)
         aggregated = (
             torch.matmul(attention, value)
@@ -635,6 +712,7 @@ class CommunicationPolicy(nn.Module):
         entity_layout: Optional[Tuple[int, int, int]] = None,
         factorized_actions: bool = True,
         message_heads: int = 4,
+        comm_agg: str = 'attention',
     ):
         super().__init__()
         if observation_dim <= 0 or hidden_dim <= 0 or gat_dim <= 0 or action_dim <= 0:
@@ -677,7 +755,9 @@ class CommunicationPolicy(nn.Module):
         self.gru = nn.GRU(hidden_dim, hidden_dim)
         self.gat = FullGraphAttention(hidden_dim, gat_dim)
         self.scheduler = GraphScheduler(gat_dim, temperature=gumbel_temperature)
-        self.message_aggregator = MaskedSelfAttention(hidden_dim, key_dim, num_heads=message_heads)
+        self.message_aggregator = MaskedSelfAttention(
+            hidden_dim, key_dim, num_heads=message_heads, aggregation=comm_agg
+        )
         feature_dim = 2 * hidden_dim
         self.post_comm_fusion = nn.Sequential(
             nn.LayerNorm(feature_dim),
@@ -714,6 +794,12 @@ class CommunicationPolicy(nn.Module):
             raise ValueError('reset_mask must have shape [batch] or [batch, agents].')
         return hidden.masked_fill(reset_mask[:, None, None], 0.0)
 
+    def _extract_agent_positions(self, observation: torch.Tensor) -> Optional[torch.Tensor]:
+        if self.entity_layout is None:
+            return None
+        s1 = self.observation_encoder._slices[1]
+        return observation[..., s1 : s1 + 2]
+
     def _fuse_decision_features(self, hidden: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
         joint_features = torch.cat((hidden, message), dim=-1)
         return hidden + self.post_comm_fusion(joint_features)
@@ -749,8 +835,12 @@ class CommunicationPolicy(nn.Module):
         )
         next_hidden = next_h.squeeze(0).view(batch, agents, self.hidden_dim)
         graph_features = self.gat(next_hidden)
+        agent_positions = self._extract_agent_positions(observation)
         graph, gumbel_noise, edge_prob_mean = self.scheduler(
-            graph_features, gumbel_noise=gumbel_noise, deterministic=deterministic_graph
+            graph_features,
+            gumbel_noise=gumbel_noise,
+            deterministic=deterministic_graph,
+            agent_positions=agent_positions,
         )
         message = self.message_aggregator(next_hidden, graph)
         # ``[h_i, x_i]``: the first half is the agent's own, topology-independent history, the
@@ -1048,11 +1138,18 @@ class CommunicationPolicy(nn.Module):
             flat_noise = gumbel_noise.reshape(flat_batch, agents * (agents - 1), 2)
 
         graph_features = self.gat(flat_hidden)
+        agent_positions = self._extract_agent_positions(observations)
+        flat_pos = (
+            agent_positions.reshape(flat_batch, agents, 2)
+            if agent_positions is not None
+            else None
+        )
         graph, flat_noise, edge_prob_mean = self.scheduler(
             graph_features,
             gumbel_noise=flat_noise,
             deterministic=False,
             need_expected_grad=need_expected_grad,
+            agent_positions=flat_pos,
         )
         message = self.message_aggregator(flat_hidden, graph)
         decision_features = self._fuse_decision_features(flat_hidden, message)
@@ -1138,6 +1235,7 @@ class CentralizedCritic(nn.Module):
         hidden_dim: int = 128,
         task_hidden_dim: Optional[int] = None,
         task_mlp_layers: int = 2,
+        local_task_critic: bool = False,
     ):
         super().__init__()
         if state_dim <= 0 or observation_dim <= 0 or hidden_dim <= 0:
@@ -1154,12 +1252,14 @@ class CentralizedCritic(nn.Module):
             self.cost_hidden_dim if task_hidden_dim is None else int(task_hidden_dim)
         )
         self.task_mlp_layers = int(task_mlp_layers)
+        self.local_task_critic = bool(local_task_critic)
 
         # LayerNorm first: the state pipeline already maps bounded columns to [-1, 1], but
         # counts and goal bits pass through unscaled, and this keeps their magnitude in check.
+        task_in_dim = self.observation_dim if self.local_task_critic else self.state_dim
         state_layers: list[nn.Module] = [
-            nn.LayerNorm(self.state_dim),
-            nn.Linear(self.state_dim, self.task_hidden_dim),
+            nn.LayerNorm(task_in_dim),
+            nn.Linear(task_in_dim, self.task_hidden_dim),
             nn.ReLU(),
         ]
         for _ in range(self.task_mlp_layers - 1):
@@ -1167,17 +1267,22 @@ class CentralizedCritic(nn.Module):
             state_layers.append(nn.ReLU())
         self.state_encoder = nn.Sequential(*state_layers)
         self.task_gru = nn.GRU(self.task_hidden_dim, self.task_hidden_dim)
-        # Independent per-agent local encoder for V_task(s, o_i): shares ZERO parameters
-        # with V_cost so large task gradients can never leak into the safety value branch.
-        self.task_obs_encoder = nn.Sequential(
-            nn.LayerNorm(self.observation_dim),
-            nn.Linear(self.observation_dim, self.cost_hidden_dim),
-            nn.ReLU(),
-        )
-        self.task_fusion = nn.Sequential(
-            nn.Linear(self.task_hidden_dim + self.cost_hidden_dim, self.task_hidden_dim),
-            nn.ReLU(),
-        )
+        if self.local_task_critic:
+            # IPPO baseline: decentralized V_task(o_i) sees only local observations.
+            self.task_obs_encoder = None
+            self.task_fusion = None
+        else:
+            # Independent per-agent local encoder for V_task(s, o_i): shares ZERO parameters
+            # with V_cost so large task gradients can never leak into the safety value branch.
+            self.task_obs_encoder = nn.Sequential(
+                nn.LayerNorm(self.observation_dim),
+                nn.Linear(self.observation_dim, self.cost_hidden_dim),
+                nn.ReLU(),
+            )
+            self.task_fusion = nn.Sequential(
+                nn.Linear(self.task_hidden_dim + self.cost_hidden_dim, self.task_hidden_dim),
+                nn.ReLU(),
+            )
         self.task_head = nn.Linear(self.task_hidden_dim, 1)
 
         self.observation_encoder = nn.Sequential(
@@ -1194,8 +1299,13 @@ class CentralizedCritic(nn.Module):
         parameter = next(self.parameters())
         device = parameter.device if device is None else device
         dtype = parameter.dtype if dtype is None else dtype
+        task_shape = (
+            (batch_size, agents, self.task_hidden_dim)
+            if self.local_task_critic
+            else (batch_size, self.task_hidden_dim)
+        )
         return CriticHidden(
-            task=torch.zeros(batch_size, self.task_hidden_dim, device=device, dtype=dtype),
+            task=torch.zeros(*task_shape, device=device, dtype=dtype),
             cost=torch.zeros(batch_size, agents, self.cost_hidden_dim, device=device, dtype=dtype),
         )
 
@@ -1240,23 +1350,31 @@ class CentralizedCritic(nn.Module):
             cost=self._reset(hidden.cost.to(state), reset_mask, 'cost'),
         )
 
-        _, task_next = self.task_gru(
-            self.state_encoder(state).unsqueeze(0),
-            hidden.task.unsqueeze(0),
-        )
-        task_hidden = task_next.squeeze(0)
+        if self.local_task_critic:
+            task_input = self.state_encoder(observation).reshape(1, batch * agents, self.task_hidden_dim)
+            _, task_next = self.task_gru(
+                task_input,
+                hidden.task.reshape(1, batch * agents, self.task_hidden_dim),
+            )
+            task_hidden = task_next.squeeze(0).view(batch, agents, self.task_hidden_dim)
+            task_value = self.task_head(task_hidden)
+        else:
+            _, task_next = self.task_gru(
+                self.state_encoder(state).unsqueeze(0),
+                hidden.task.unsqueeze(0),
+            )
+            task_hidden = task_next.squeeze(0)
+            task_local = self.task_obs_encoder(observation)
+            task_feat = self.task_fusion(
+                torch.cat((task_hidden.unsqueeze(1).expand(-1, agents, -1), task_local), dim=-1)
+            )
+            task_value = self.task_head(task_feat)
         cost_input = self.observation_encoder(observation).reshape(1, batch * agents, self.cost_hidden_dim)
         _, cost_next = self.cost_gru(
             cost_input,
             hidden.cost.reshape(1, batch * agents, self.cost_hidden_dim),
         )
         cost_hidden = cost_next.squeeze(0).view(batch, agents, self.cost_hidden_dim)
-
-        task_local = self.task_obs_encoder(observation)
-        task_feat = self.task_fusion(
-            torch.cat((task_hidden.unsqueeze(1).expand(-1, agents, -1), task_local), dim=-1)
-        )
-        task_value = self.task_head(task_feat)
         cost_value = self.cost_head(cost_hidden)
         return CriticOutput(
             value=torch.cat((task_value, cost_value), dim=-1),
@@ -1301,9 +1419,14 @@ class CentralizedCritic(nn.Module):
             hidden = self.initial_hidden(batch, agents, device=states.device, dtype=states.dtype)
         else:
             hidden = initial_hidden
-            if tuple(hidden.task.shape) != (batch, self.task_hidden_dim):
+            expected_task_shape = (
+                (batch, agents, self.task_hidden_dim)
+                if self.local_task_critic
+                else (batch, self.task_hidden_dim)
+            )
+            if tuple(hidden.task.shape) != expected_task_shape:
                 raise ValueError(
-                    f'initial task hidden must have shape {(batch, self.task_hidden_dim)}, '
+                    f'initial task hidden must have shape {expected_task_shape}, '
                     f'got {tuple(hidden.task.shape)}.'
                 )
             if tuple(hidden.cost.shape) != (batch, agents, self.cost_hidden_dim):
@@ -1323,17 +1446,34 @@ class CentralizedCritic(nn.Module):
                     f'got {tuple(step_resets.shape)}.'
                 )
 
-        encoded_states = self.state_encoder(states)
         encoded_observations = self.observation_encoder(observations)
         flat_obs = encoded_observations.reshape(steps, batch * agents, self.cost_hidden_dim)
-
-        task_seq = _run_gru_sequence(
-            self.task_gru,
-            encoded_states,
-            hidden.task,
-            batch=batch,
-            step_resets=step_resets,
-        )
+        if self.local_task_critic:
+            encoded_task = self.state_encoder(observations).reshape(
+                steps, batch * agents, self.task_hidden_dim
+            )
+            task_seq = _run_gru_sequence(
+                self.task_gru,
+                encoded_task,
+                hidden.task,
+                batch=batch,
+                step_resets=step_resets,
+            ).view(steps, batch, agents, self.task_hidden_dim)
+            task_value = self.task_head(task_seq)
+        else:
+            encoded_states = self.state_encoder(states)
+            task_seq = _run_gru_sequence(
+                self.task_gru,
+                encoded_states,
+                hidden.task,
+                batch=batch,
+                step_resets=step_resets,
+            )
+            task_local = self.task_obs_encoder(observations)
+            task_feat = self.task_fusion(
+                torch.cat((task_seq.unsqueeze(2).expand(-1, -1, agents, -1), task_local), dim=-1)
+            )
+            task_value = self.task_head(task_feat)
         cost_seq = _run_gru_sequence(
             self.cost_gru,
             flat_obs,
@@ -1341,12 +1481,6 @@ class CentralizedCritic(nn.Module):
             batch=batch,
             step_resets=step_resets,
         ).view(steps, batch, agents, self.cost_hidden_dim)
-
-        task_local = self.task_obs_encoder(observations)
-        task_feat = self.task_fusion(
-            torch.cat((task_seq.unsqueeze(2).expand(-1, -1, agents, -1), task_local), dim=-1)
-        )
-        task_value = self.task_head(task_feat)
         cost_value = self.cost_head(cost_seq)
         return CriticOutput(
             value=torch.cat((task_value, cost_value), dim=-1),

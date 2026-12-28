@@ -1446,6 +1446,159 @@ class SplitHeadTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(param.grad).all(), f'Non-finite grad for {name}')
             self.assertGreater(float(param.grad.abs().sum()), 0.0, f'Zero grad for {name}')
 
+    def test_local_task_critic_ippo_invariance_parity_and_step(self) -> None:
+        from mate.algorithms.model import CentralizedCritic
+
+        torch.manual_seed(101)
+        config = load_config('MATE-4v8-9-mobile-rand.yaml', max_episode_steps=8)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=21, hide_obs_progress=True)
+        critic = CentralizedCritic(
+            env.state_dim,
+            env.observation_dim,
+            hidden_dim=32,
+            task_hidden_dim=48,
+            local_task_critic=True,
+        )
+        self.assertIsNone(critic.task_obs_encoder)
+        self.assertIsNone(critic.task_fusion)
+
+        steps, batch, agents = 5, 2, env.num_cameras
+        states_a = torch.randn(steps, batch, env.state_dim)
+        states_b = torch.randn(steps, batch, env.state_dim) * 100.0 + 7.0
+        obs_seq = torch.randn(steps, batch, agents, env.observation_dim)
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[2, 1] = True
+
+        out_a = critic.evaluate_sequence(states_a, obs_seq, dones=dones)
+        out_b = critic.evaluate_sequence(states_b, obs_seq, dones=dones)
+        self.assertTrue(torch.equal(out_a.value, out_b.value))
+
+        # Step-by-step parity with evaluate_sequence.
+        h = critic.initial_hidden(batch, agents)
+        step_vals = []
+        for t in range(steps):
+            rm = dones[t - 1] if t > 0 else None
+            ot = critic(states_a[t], obs_seq[t], h, reset_mask=rm)
+            step_vals.append(ot.value)
+            h = ot.next_hidden
+        self.assertTrue(torch.allclose(out_a.value, torch.stack(step_vals, dim=0), atol=1e-5))
+
+        # End-to-end PPOTrainer update with critic_mode='local'.
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        policy = CommunicationPolicy(
+            env.observation_dim, hidden_dim=32, gat_dim=32, action_dim=25, entity_layout=layout
+        )
+        policy.scheduler.force_zero_graph = True
+        trainer = PPOTrainer(
+            policy,
+            env,
+            ppo_epochs=1,
+            num_minibatches=1,
+            critic_task_hidden_dim=48,
+            critic_cost_hidden_dim=32,
+            critic_mode='local',
+        )
+        stats = trainer.train_iteration(4)
+        for key, value in stats.items():
+            self.assertTrue(torch.isfinite(torch.tensor(float(value))), f'Non-finite {key}={value}')
+
+    def test_commnet_mean_aggregation_exact_and_zero_graph(self) -> None:
+        from mate.algorithms.model import MaskedSelfAttention
+
+        torch.manual_seed(102)
+        agg = MaskedSelfAttention(16, num_heads=4, aggregation='mean')
+        hidden = torch.randn(2, 4, 16)
+        eye = torch.eye(4, dtype=torch.bool)
+        full_graph = (~eye).float().unsqueeze(0).expand(2, -1, -1)
+        out = agg(hidden, full_graph)
+
+        val = agg.value(hidden)
+        expected_pre = (val.sum(dim=1, keepdim=True) - val) / 3.0
+        expected = agg.out_proj(expected_pre)
+        self.assertTrue(torch.allclose(out, expected, atol=1e-5))
+
+        out_zero = agg(hidden, torch.zeros_like(full_graph))
+        self.assertEqual(float(out_zero.abs().max()), 0.0)
+
+        out.pow(2).mean().backward()
+        self.assertIsNotNone(agg.value.weight.grad)
+        self.assertGreater(float(agg.value.weight.grad.abs().sum()), 0.0)
+
+    def test_static_knn_and_random_graph_modes_and_replay_parity(self) -> None:
+        torch.manual_seed(103)
+        config = load_config('MATE-4v8-9-mobile-rand.yaml', max_episode_steps=8)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=23, hide_obs_progress=True)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        policy = CommunicationPolicy(
+            env.observation_dim, hidden_dim=32, gat_dim=32, action_dim=25, entity_layout=layout
+        )
+
+        # k-NN picks exact nearest spatial neighbour when density=0.33 => k = round(0.33 * 3) = 1.
+        policy.scheduler.static_mode = 'knn'
+        policy.scheduler.static_density = 0.33
+        gf = torch.zeros(1, 4, 32)
+        pos = torch.tensor([[[0.0, 0.0], [0.1, 0.0], [0.8, 0.0], [0.9, 0.0]]])
+        graph_knn, _, dens_knn = policy.scheduler(gf, agent_positions=pos)
+        self.assertAlmostEqual(float(dens_knn[0]), 1.0 / 3.0, places=5)
+        expected_knn = torch.tensor(
+            [[[0, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 1], [0, 0, 1, 0]]], dtype=graph_knn.dtype
+        )
+        self.assertTrue(torch.equal(graph_knn, expected_knn))
+
+        # Random graph mode replays bitwise identically from saved gumbel_noise across seq vs step.
+        policy.scheduler.static_mode = 'random'
+        policy.scheduler.static_density = 0.5
+        steps, batch, agents = 5, 2, env.num_cameras
+        obs_seq = torch.randn(steps, batch, agents, env.observation_dim)
+        actions = torch.randint(0, 25, (steps, batch, agents, 2))
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        init_h = policy.initial_hidden(batch, agents)
+        policy.eval()
+        with torch.no_grad():
+            seq_out = policy.evaluate_actions_sequence(obs_seq, actions, init_h, dones=dones)
+            saved_noise = seq_out.gumbel_noise
+            step_h = init_h
+            step_graphs = []
+            step_lp = []
+            for t in range(steps):
+                ot = policy.evaluate_actions(
+                    obs_seq[t], actions[t], step_h, gumbel_noise=saved_noise[t]
+                )
+                step_graphs.append(ot.graph)
+                step_lp.append(ot.log_prob)
+                step_h = ot.next_hidden
+        self.assertTrue(torch.equal(seq_out.graph, torch.stack(step_graphs, dim=0)))
+        self.assertTrue(torch.allclose(seq_out.log_prob, torch.stack(step_lp, dim=0), atol=1e-5))
+
+    def test_cross_scale_4v8_to_8v16_zero_shot_load(self) -> None:
+        torch.manual_seed(104)
+        cfg4 = load_config('MATE-4v8-9-mobile-rand.yaml', max_episode_steps=4)
+        cfg8 = load_config('MATE-8v16-9-mobile-rand.yaml', max_episode_steps=4)
+        env4 = TorchMultiCamera(cfg4, num_envs=1, device='cpu', seed=31, hide_obs_progress=True)
+        env8 = TorchMultiCamera(cfg8, num_envs=1, device='cpu', seed=31, hide_obs_progress=True)
+        pol4 = CommunicationPolicy(
+            env4.observation_dim,
+            hidden_dim=64,
+            gat_dim=64,
+            action_dim=25,
+            entity_layout=(env4.num_cameras, env4.env.num_targets, env4.env.num_obstacles),
+        )
+        pol8 = CommunicationPolicy(
+            env8.observation_dim,
+            hidden_dim=64,
+            gat_dim=64,
+            action_dim=25,
+            entity_layout=(env8.num_cameras, env8.env.num_targets, env8.env.num_obstacles),
+        )
+        pol8.load_state_dict(pol4.state_dict())
+        pol8.eval()
+        obs8 = env8.reset()
+        with torch.no_grad():
+            out8 = pol8(obs8, deterministic=True)
+        self.assertEqual(tuple(out8.action.shape), (1, 8, 2))
+        self.assertEqual(tuple(out8.graph.shape), (1, 8, 8))
+        self.assertTrue(torch.isfinite(out8.logits).all())
+
 
 if __name__ == '__main__':
     unittest.main()

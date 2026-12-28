@@ -809,6 +809,7 @@ class PPOTrainer:
         critic_task_hidden_dim: int = 256,
         critic_cost_hidden_dim: int = 128,
         critic_task_mlp_layers: int = 2,
+        critic_mode: str = 'centralized',
         value_normalization: bool = True,
         safety_budget: Optional[float] = None,
         safety_pid_kp: float = 2.0,
@@ -903,6 +904,9 @@ class PPOTrainer:
         # matter in practice: a critic gradient spike can no longer shrink the actor's step
         # through a shared clip, and the actor's parameters contain no value head at all, so
         # the deployed policy is genuinely decentralised.
+        if critic_mode not in ('centralized', 'local'):
+            raise ValueError(f"critic_mode must be 'centralized' or 'local'; got {critic_mode!r}.")
+        self.critic_mode = critic_mode
         if critic is None:
             state_dim = getattr(env, 'state_dim', None)
             observation_dim = getattr(env, 'observation_dim', None)
@@ -913,6 +917,7 @@ class PPOTrainer:
                     hidden_dim=critic_cost_hidden_dim,
                     task_hidden_dim=critic_task_hidden_dim,
                     task_mlp_layers=critic_task_mlp_layers,
+                    local_task_critic=(self.critic_mode == 'local'),
                 )
         if critic is not None:
             critic = critic.to(next(policy.parameters()).device)
