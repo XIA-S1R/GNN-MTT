@@ -126,6 +126,9 @@ class FullGraphAttention(nn.Module):
         return F.elu(aggregated) + self.skip(hidden)
 
 
+EDGE_GEO_DIM = 5
+
+
 class GraphScheduler(nn.Module):
     """Generate a directed hard off-diagonal graph (no self-loops)."""
 
@@ -134,11 +137,15 @@ class GraphScheduler(nn.Module):
         node_features: int,
         hidden_features: int = 256,
         temperature: float = 1.0,
+        edge_dim: int = 0,
     ):
         super().__init__()
+        if edge_dim < 0:
+            raise ValueError('edge_dim must be non-negative.')
+        self.edge_dim = int(edge_dim)
         self.temperature = float(temperature)
         self.edge_mlp = nn.Sequential(
-            nn.Linear(2 * node_features, hidden_features),
+            nn.Linear(2 * node_features + self.edge_dim, hidden_features),
             nn.ReLU(),
             nn.Linear(hidden_features, hidden_features // 2),
             nn.ReLU(),
@@ -194,6 +201,7 @@ class GraphScheduler(nn.Module):
         deterministic: bool = False,
         need_expected_grad: bool = True,
         agent_positions: Optional[torch.Tensor] = None,
+        edge_geo: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         batch, agents, _ = graph_features.shape
         num_edges = max(agents * (agents - 1), 0)
@@ -283,7 +291,20 @@ class GraphScheduler(nn.Module):
             raise ValueError(f'Unsupported static_mode: {self.static_mode!r}.')
 
         row_idx, col_idx, flat_idx, _ = self._off_diagonal_indices(agents, graph_features.device)
-        edge_features = torch.cat((graph_features[:, row_idx], graph_features[:, col_idx]), dim=-1)
+        if self.edge_dim > 0:
+            if edge_geo is not None:
+                geo_edges = edge_geo.to(device=graph_features.device, dtype=graph_features.dtype)[
+                    :, row_idx, col_idx
+                ]
+            else:
+                geo_edges = graph_features.new_zeros(batch, num_edges, self.edge_dim)
+            edge_features = torch.cat(
+                (graph_features[:, row_idx], graph_features[:, col_idx], geo_edges), dim=-1
+            )
+        else:
+            edge_features = torch.cat(
+                (graph_features[:, row_idx], graph_features[:, col_idx]), dim=-1
+            )
         logits = self._clamp_logits(self.edge_mlp(edge_features), self.logit_clamp)
 
         # Expected off-diagonal density of the sampled graph, mean of P(A_ij = 1) over edges.
@@ -360,6 +381,7 @@ class MaskedSelfAttention(nn.Module):
         key_features: Optional[int] = None,
         num_heads: int = 4,
         aggregation: str = 'attention',
+        edge_dim: int = 0,
     ):
         super().__init__()
         if aggregation not in ('attention', 'mean'):
@@ -369,8 +391,11 @@ class MaskedSelfAttention(nn.Module):
         hidden_features = int(hidden_features)
         key_features = int(key_features)
         num_heads = int(num_heads)
+        edge_dim = int(edge_dim)
         if num_heads < 1:
             raise ValueError(f'num_heads must be >= 1; got {num_heads}.')
+        if edge_dim < 0:
+            raise ValueError(f'edge_dim must be >= 0; got {edge_dim}.')
         if hidden_features % num_heads != 0 or key_features % num_heads != 0:
             raise ValueError(
                 f'hidden_features ({hidden_features}) and key_features ({key_features}) '
@@ -379,15 +404,27 @@ class MaskedSelfAttention(nn.Module):
         self.hidden_features = hidden_features
         self.key_features = key_features
         self.num_heads = num_heads
+        self.edge_dim = edge_dim
         self.head_key_dim = key_features // num_heads
         self.head_val_dim = hidden_features // num_heads
         self.query = nn.Linear(hidden_features, key_features, bias=False)
         self.key = nn.Linear(hidden_features, key_features, bias=False)
         self.value = nn.Linear(hidden_features, hidden_features, bias=False)
+        if self.edge_dim > 0:
+            self.edge_key = nn.Linear(self.edge_dim, key_features, bias=False)
+            self.edge_value = nn.Linear(self.edge_dim, hidden_features, bias=False)
+        else:
+            self.edge_key = None
+            self.edge_value = None
         self.out_proj = nn.Linear(hidden_features, hidden_features, bias=False)
         self._eye_cache: dict = {}
 
-    def forward(self, hidden: torch.Tensor, graph: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        graph: torch.Tensor,
+        edge_geo: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         batch, agents, _ = hidden.shape
         if agents <= 1:
             return torch.zeros_like(hidden)
@@ -396,6 +433,7 @@ class MaskedSelfAttention(nn.Module):
         if eye is None:
             eye = torch.eye(agents, device=hidden.device, dtype=torch.bool).view(1, 1, agents, agents)
             self._eye_cache[eye_key] = eye
+        masked_geo = None
         if self.aggregation == 'mean':
             # CommNet baseline: uniform off-diagonal mean 1/(N-1) masked by graph.
             soft_weights = (~eye).to(hidden.dtype) / float(agents - 1)
@@ -410,7 +448,18 @@ class MaskedSelfAttention(nn.Module):
                 .view(batch, agents, self.num_heads, self.head_key_dim)
                 .transpose(1, 2)
             )
-            scores = torch.matmul(query, key.transpose(-1, -2)) / (self.head_key_dim ** 0.5)
+            scores = torch.matmul(query, key.transpose(-1, -2))
+            if self.edge_dim > 0 and edge_geo is not None:
+                # Hard-mask edge geometry by g_ij BEFORE linear projection so dropped edges
+                # contribute exact 0.0 to both attention logits and aggregated values.
+                masked_geo = edge_geo.to(device=hidden.device, dtype=hidden.dtype) * graph.unsqueeze(-1)
+                edge_k = (
+                    self.edge_key(masked_geo)
+                    .view(batch, agents, agents, self.num_heads, self.head_key_dim)
+                    .permute(0, 3, 1, 2, 4)
+                )
+                scores = scores + (query.unsqueeze(3) * edge_k).sum(dim=-1)
+            scores = scores / (self.head_key_dim ** 0.5)
             scores = scores.masked_fill(eye, float('-inf'))
             soft_weights = torch.softmax(scores, dim=-1)
         value = (
@@ -419,11 +468,15 @@ class MaskedSelfAttention(nn.Module):
             .transpose(1, 2)
         )
         attention = soft_weights * graph.unsqueeze(1)
-        aggregated = (
-            torch.matmul(attention, value)
-            .transpose(1, 2)
-            .reshape(batch, agents, self.hidden_features)
-        )
+        agg = torch.matmul(attention, value)
+        if masked_geo is not None:
+            edge_v = (
+                self.edge_value(masked_geo)
+                .view(batch, agents, agents, self.num_heads, self.head_val_dim)
+                .permute(0, 3, 1, 2, 4)
+            )
+            agg = agg + (attention.unsqueeze(-1) * edge_v).sum(dim=3)
+        aggregated = agg.transpose(1, 2).reshape(batch, agents, self.hidden_features)
         return self.out_proj(aggregated)
 
 
@@ -713,14 +766,20 @@ class CommunicationPolicy(nn.Module):
         factorized_actions: bool = True,
         message_heads: int = 4,
         comm_agg: str = 'attention',
+        use_edge_geo: bool = True,
+        fusion_mode: str = 'rezero',
     ):
         super().__init__()
         if observation_dim <= 0 or hidden_dim <= 0 or gat_dim <= 0 or action_dim <= 0:
             raise ValueError('Model dimensions must be positive.')
+        if fusion_mode not in ('rezero', 'legacy'):
+            raise ValueError(f"fusion_mode must be 'rezero' or 'legacy'; got {fusion_mode!r}.")
         self.observation_dim = int(observation_dim)
         self.hidden_dim = int(hidden_dim)
         self.action_dim = int(action_dim)
         self.factorized_actions = bool(factorized_actions)
+        self.use_edge_geo = bool(use_edge_geo)
+        self.fusion_mode = fusion_mode
         if self.factorized_actions:
             levels = int(round(math.sqrt(self.action_dim)))
             if levels < 2 or levels * levels != self.action_dim:
@@ -754,17 +813,46 @@ class CommunicationPolicy(nn.Module):
             )
         self.gru = nn.GRU(hidden_dim, hidden_dim)
         self.gat = FullGraphAttention(hidden_dim, gat_dim)
-        self.scheduler = GraphScheduler(gat_dim, temperature=gumbel_temperature)
+        edge_dim = EDGE_GEO_DIM if self.use_edge_geo else 0
+        self.scheduler = GraphScheduler(gat_dim, temperature=gumbel_temperature, edge_dim=edge_dim)
         self.message_aggregator = MaskedSelfAttention(
-            hidden_dim, key_dim, num_heads=message_heads, aggregation=comm_agg
+            hidden_dim, key_dim, num_heads=message_heads, aggregation=comm_agg, edge_dim=edge_dim
         )
         feature_dim = 2 * hidden_dim
-        self.post_comm_fusion = nn.Sequential(
-            nn.LayerNorm(feature_dim),
-            nn.Linear(feature_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-        )
+        if self.fusion_mode == 'rezero':
+            # Isomorphic single-agent residual trunk (shared identically by NoComm & Full)
+            # plus LN-aligned ReZero-gated communication residual so comm signals cannot
+            # be drowned by self-feature norm growth.
+            self.post_comm_fusion = None
+            self.self_fusion = nn.Sequential(
+                nn.LayerNorm(hidden_dim),
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+            self.self_base_norm = nn.LayerNorm(hidden_dim)
+            self.comm_h_norm = nn.LayerNorm(hidden_dim)
+            self.comm_x_norm = nn.LayerNorm(hidden_dim)
+            self.comm_fusion = nn.Sequential(
+                nn.Linear(feature_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+            )
+            self.comm_alpha = nn.Parameter(torch.full((hidden_dim,), 0.1))
+        else:
+            self.post_comm_fusion = nn.Sequential(
+                nn.LayerNorm(feature_dim),
+                nn.Linear(feature_dim, hidden_dim),
+                nn.ReLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+            self.self_fusion = None
+            self.self_base_norm = None
+            self.comm_h_norm = None
+            self.comm_x_norm = None
+            self.comm_fusion = None
+            self.comm_alpha = None
         self.policy_head = nn.Linear(hidden_dim, head_out_dim)
         self.movement_head = nn.Linear(hidden_dim, head_out_dim)
         # No value heads: the actor is a pure decentralised policy. Everything the critic
@@ -800,9 +888,41 @@ class CommunicationPolicy(nn.Module):
         s1 = self.observation_encoder._slices[1]
         return observation[..., s1 : s1 + 2]
 
-    def _fuse_decision_features(self, hidden: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-        joint_features = torch.cat((hidden, message), dim=-1)
-        return hidden + self.post_comm_fusion(joint_features)
+    @staticmethod
+    def _compute_edge_geometry(
+        agent_positions: Optional[torch.Tensor],
+        batch: int,
+        agents: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if agent_positions is None or agents <= 1:
+            return torch.zeros(batch, agents, agents, EDGE_GEO_DIM, device=device, dtype=dtype)
+        pos = agent_positions.to(device=device, dtype=dtype)
+        delta = pos.unsqueeze(1) - pos.unsqueeze(2)  # [B, i, j, 2] = p_j - p_i
+        dist = torch.sqrt((delta * delta).sum(dim=-1, keepdim=True) + 1e-8)
+        unit = delta / dist
+        geo = torch.cat((delta, dist, unit), dim=-1)
+        eye = torch.eye(agents, device=device, dtype=torch.bool).view(1, agents, agents, 1)
+        return geo.masked_fill(eye, 0.0)
+
+    def _fuse_decision_features(
+        self,
+        hidden: torch.Tensor,
+        message: torch.Tensor,
+        graph: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.fusion_mode == 'legacy':
+            return hidden + self.post_comm_fusion(torch.cat((hidden, message), dim=-1))
+        h_base = self.self_base_norm(hidden + self.self_fusion(hidden))
+        if graph is not None:
+            has_msg = graph.sum(dim=-1, keepdim=True).clamp(0.0, 1.0).to(hidden.dtype)
+        else:
+            has_msg = (message.abs().sum(dim=-1, keepdim=True) > 0).to(hidden.dtype)
+        delta_comm = self.comm_fusion(
+            torch.cat((self.comm_h_norm(hidden), self.comm_x_norm(message)), dim=-1)
+        )
+        return h_base + self.comm_alpha * has_msg * delta_comm
 
     def _features(
         self,
@@ -836,18 +956,22 @@ class CommunicationPolicy(nn.Module):
         next_hidden = next_h.squeeze(0).view(batch, agents, self.hidden_dim)
         graph_features = self.gat(next_hidden)
         agent_positions = self._extract_agent_positions(observation)
+        edge_geo = (
+            self._compute_edge_geometry(
+                agent_positions, batch, agents, next_hidden.device, next_hidden.dtype
+            )
+            if self.use_edge_geo
+            else None
+        )
         graph, gumbel_noise, edge_prob_mean = self.scheduler(
             graph_features,
             gumbel_noise=gumbel_noise,
             deterministic=deterministic_graph,
             agent_positions=agent_positions,
+            edge_geo=edge_geo,
         )
-        message = self.message_aggregator(next_hidden, graph)
-        # ``[h_i, x_i]``: the first half is the agent's own, topology-independent history, the
-        # second half is pure teammate information. A residual nonlinear fusion layer computes
-        # cross-agent interactions (e.g., self-vs-teammate target overlap) while preserving a
-        # direct skip path from ``h_i`` and identical depth/capacity when ``x_i == 0``.
-        decision_features = self._fuse_decision_features(next_hidden, message)
+        message = self.message_aggregator(next_hidden, graph, edge_geo=edge_geo)
+        decision_features = self._fuse_decision_features(next_hidden, message, graph=graph)
         logits = torch.stack(
             (self.policy_head(decision_features), self.movement_head(decision_features)), dim=-2
         )
@@ -1144,15 +1268,23 @@ class CommunicationPolicy(nn.Module):
             if agent_positions is not None
             else None
         )
+        edge_geo = (
+            self._compute_edge_geometry(
+                flat_pos, flat_batch, agents, flat_hidden.device, flat_hidden.dtype
+            )
+            if self.use_edge_geo
+            else None
+        )
         graph, flat_noise, edge_prob_mean = self.scheduler(
             graph_features,
             gumbel_noise=flat_noise,
             deterministic=False,
             need_expected_grad=need_expected_grad,
             agent_positions=flat_pos,
+            edge_geo=edge_geo,
         )
-        message = self.message_aggregator(flat_hidden, graph)
-        decision_features = self._fuse_decision_features(flat_hidden, message)
+        message = self.message_aggregator(flat_hidden, graph, edge_geo=edge_geo)
+        decision_features = self._fuse_decision_features(flat_hidden, message, graph=graph)
         logits = torch.stack(
             (self.policy_head(decision_features), self.movement_head(decision_features)), dim=-2
         )

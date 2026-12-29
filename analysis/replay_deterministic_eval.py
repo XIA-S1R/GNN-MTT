@@ -107,6 +107,8 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
         if "policy_head.weight" in policy_state
         else (run_args.get("action_head_mode", "joint") == "factorized")
     )
+    use_edge_geo = 'message_aggregator.edge_key.weight' in policy_state
+    fusion_mode = 'rezero' if 'comm_alpha' in policy_state else 'legacy'
     policy = CommunicationPolicy(
         env.observation_dim,
         hidden_dim=hidden_dim,
@@ -114,6 +116,8 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
         entity_layout=entity_layout,
         factorized_actions=factorized_actions,
         comm_agg=run_args.get("comm_agg", "attention"),
+        use_edge_geo=use_edge_geo,
+        fusion_mode=fusion_mode,
     ).to(device)
     policy.load_state_dict(policy_state)
     graph_mode = run_args.get("graph_mode", "learned")

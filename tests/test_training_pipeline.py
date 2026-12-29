@@ -1138,7 +1138,8 @@ class SplitHeadTests(unittest.TestCase):
             critic_task_mlp_layers=2,
         )
         self.assertEqual(policy.gru.hidden_size, 256)
-        self.assertEqual(policy.post_comm_fusion[1].in_features, 512)
+        self.assertEqual(policy.comm_fusion[0].in_features, 512)
+        self.assertEqual(policy.self_fusion[1].in_features, 256)
         self.assertEqual(policy.policy_head.in_features, 256)
         self.assertEqual(trainer.critic.task_gru.hidden_size, 256)
         self.assertEqual(trainer.critic.cost_gru.hidden_size, 128)
@@ -1407,7 +1408,8 @@ class SplitHeadTests(unittest.TestCase):
             step_lp_t = torch.stack(step_lp, dim=0)
         self.assertTrue(torch.allclose(seq_out.log_prob, step_lp_t, atol=1e-5))
 
-        # 3. Zero-graph mode produces exact zero message and finite non-zero gradients through fusion & GRU.
+        # 3. Zero-graph mode produces exact zero message and finite non-zero gradients through
+        # isomorphic self_fusion & GRU, with zero leakage into comm_fusion/comm_alpha.
         policy.train()
         policy.scheduler.force_zero_graph = True
         policy.scheduler.freeze_full_graph = False
@@ -1421,15 +1423,18 @@ class SplitHeadTests(unittest.TestCase):
         for name, param in [
             ('policy_head', policy.policy_head.weight),
             ('movement_head', policy.movement_head.weight),
-            ('post_comm_fusion.1', policy.post_comm_fusion[1].weight),
-            ('post_comm_fusion.3', policy.post_comm_fusion[3].weight),
+            ('self_fusion.1', policy.self_fusion[1].weight),
+            ('self_fusion.3', policy.self_fusion[3].weight),
             ('gru', policy.gru.weight_ih_l0),
         ]:
             self.assertIsNotNone(param.grad, f'Missing grad for {name} in zero-graph mode')
             self.assertTrue(torch.isfinite(param.grad).all(), f'Non-finite grad for {name}')
             self.assertGreater(float(param.grad.abs().sum()), 0.0, f'Zero grad for {name}')
+        self.assertTrue(
+            policy.comm_alpha.grad is None or float(policy.comm_alpha.grad.abs().sum()) == 0.0
+        )
 
-        # 4. Full-graph mode sends non-zero gradients into fusion, message aggregator, GRU, and encoder.
+        # 4. Full-graph mode sends non-zero gradients into self/comm fusion, alpha, edge_key/val, GRU, encoder.
         policy.scheduler.force_zero_graph = False
         policy.scheduler.freeze_full_graph = True
         policy.zero_grad()
@@ -1438,7 +1443,11 @@ class SplitHeadTests(unittest.TestCase):
         )
         (-out_full.log_prob.mean()).backward()
         for name, param in [
-            ('post_comm_fusion.1', policy.post_comm_fusion[1].weight),
+            ('self_fusion.1', policy.self_fusion[1].weight),
+            ('comm_fusion.0', policy.comm_fusion[0].weight),
+            ('comm_alpha', policy.comm_alpha),
+            ('message_aggregator.edge_key', policy.message_aggregator.edge_key.weight),
+            ('message_aggregator.edge_value', policy.message_aggregator.edge_value.weight),
             ('message_aggregator.out_proj', policy.message_aggregator.out_proj.weight),
             ('gru', policy.gru.weight_ih_l0),
             ('encoder.self_mlp', policy.observation_encoder.self_mlp[0].weight),
@@ -1446,6 +1455,88 @@ class SplitHeadTests(unittest.TestCase):
             self.assertIsNotNone(param.grad, f'Missing grad for {name} in full-graph mode')
             self.assertTrue(torch.isfinite(param.grad).all(), f'Non-finite grad for {name}')
             self.assertGreater(float(param.grad.abs().sum()), 0.0, f'Zero grad for {name}')
+
+        # 5. Legacy fusion mode stays intact for backwards compatibility.
+        legacy_pol = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=32,
+            gat_dim=32,
+            action_dim=25,
+            entity_layout=layout,
+            factorized_actions=True,
+            use_edge_geo=False,
+            fusion_mode='legacy',
+        )
+        self.assertIsNotNone(legacy_pol.post_comm_fusion)
+        self.assertIsNone(legacy_pol.comm_alpha)
+        legacy_out = legacy_pol.evaluate_actions_sequence(
+            obs_seq, actions, init_h, dones=dones, gumbel_noise=gumbel
+        )
+        self.assertTrue(torch.isfinite(legacy_out.log_prob).all())
+
+    def test_edge_conditioned_geo_hard_mask_zero_leakage_and_alpha_logging(self) -> None:
+        torch.manual_seed(107)
+        config = load_config('MATE-4v8-9-mobile-hard.yaml', max_episode_steps=8)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=41, hide_obs_progress=True)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        pol = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=32,
+            gat_dim=32,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+        )
+        pol.eval()
+
+        # Risk 3: when edge (0, 2) has g_02 == 0, perturbing agent 2's geometry causes exact 0.0 change at agent 0.
+        hidden = torch.randn(2, 4, 32)
+        graph = torch.tensor(
+            [[[0, 1, 0, 0], [1, 0, 1, 0], [0, 1, 0, 1], [0, 0, 1, 0]]], dtype=hidden.dtype
+        ).expand(2, -1, -1).clone()
+        pos_a = torch.tensor(
+            [[[0.0, 0.0], [0.2, 0.1], [-0.5, 0.4], [0.6, -0.3]]], dtype=hidden.dtype
+        ).expand(2, -1, -1).clone()
+        pos_b = pos_a.clone()
+        pos_b[:, 2, :] = torch.tensor([[0.9, -0.9]])
+        geo_a = pol._compute_edge_geometry(pos_a, 2, 4, hidden.device, hidden.dtype)
+        geo_b = pol._compute_edge_geometry(pos_b, 2, 4, hidden.device, hidden.dtype)
+        with torch.no_grad():
+            msg_a = pol.message_aggregator(hidden, graph, edge_geo=geo_a)
+            msg_b = pol.message_aggregator(hidden, graph, edge_geo=geo_b)
+        # Agent 0 has only edge from agent 1 (not agent 2) -> exact 0.0 change.
+        self.assertEqual(float((msg_a[:, 0] - msg_b[:, 0]).abs().max()), 0.0)
+        # Agent 1 has edge from agent 2 -> strictly non-zero change.
+        self.assertGreater(float((msg_a[:, 1] - msg_b[:, 1]).abs().max()), 1e-4)
+
+        # Zero-shot 4v8 -> 8v16 compatibility with edge_geo + rezero.
+        cfg8 = load_config('MATE-8v16-9-mobile-rand.yaml', max_episode_steps=4)
+        env8 = TorchMultiCamera(cfg8, num_envs=1, device='cpu', seed=43, hide_obs_progress=True)
+        pol8 = CommunicationPolicy(
+            env8.observation_dim,
+            hidden_dim=32,
+            gat_dim=32,
+            action_dim=25,
+            entity_layout=(env8.num_cameras, env8.env.num_targets, env8.env.num_obstacles),
+            use_edge_geo=True,
+            fusion_mode='rezero',
+        )
+        pol8.load_state_dict(pol.state_dict())
+        pol8.eval()
+        with torch.no_grad():
+            o8 = pol8(env8.reset(), deterministic=True)
+        self.assertTrue(torch.isfinite(o8.logits).all())
+
+        # PPOTrainer logs finite comm_alpha_abs_mean & comm_alpha_mean.
+        pol.train()
+        pol.scheduler.freeze_full_graph = True
+        trainer = PPOTrainer(pol, env, learning_rate=1e-3, ppo_epochs=1, num_minibatches=1)
+        stats = trainer.train_iteration(4)
+        self.assertIn('comm_alpha_abs_mean', stats)
+        self.assertIn('comm_alpha_mean', stats)
+        self.assertTrue(torch.isfinite(torch.tensor(stats['comm_alpha_abs_mean'])))
+        self.assertGreater(stats['comm_alpha_abs_mean'], 0.0)
 
     def test_local_task_critic_ippo_invariance_parity_and_step(self) -> None:
         from mate.algorithms.model import CentralizedCritic

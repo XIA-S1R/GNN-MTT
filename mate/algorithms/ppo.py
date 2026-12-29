@@ -1640,6 +1640,11 @@ class PPOTrainer:
             'agent_collision_step_rate': float(rollout.agent_collisions.float().mean()),
             'safety_lambda': float(active_beta_cost),
         }
+        comm_alpha = getattr(self.policy, 'comm_alpha', None)
+        if comm_alpha is not None:
+            alpha_d = comm_alpha.detach()
+            last_stats['comm_alpha_abs_mean'] = float(alpha_d.abs().mean().item())
+            last_stats['comm_alpha_mean'] = float(alpha_d.mean().item())
         if self.safety_pid is not None:
             observed_collision_rate = last_stats['agent_collision_step_rate']
             safety_violation = observed_collision_rate - self.safety_pid.budget

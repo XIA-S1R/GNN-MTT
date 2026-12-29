@@ -577,6 +577,17 @@ def main() -> None:
         help='message aggregation mode: 4-head masked attention or uniform off-diagonal mean (CommNet)',
     )
     parser.add_argument(
+        '--no-edge-geo',
+        action='store_true',
+        help='disable 5D relative edge geometry features e_ij in MaskedSelfAttention and GraphScheduler',
+    )
+    parser.add_argument(
+        '--fusion-mode',
+        choices=('rezero', 'legacy'),
+        default='rezero',
+        help='post-comm fusion mode: isomorphic self residual + LN-aligned ReZero gate or legacy residual MLP',
+    )
+    parser.add_argument(
         '--encoder-type',
         choices=('entity', 'mlp'),
         default='entity',
@@ -759,6 +770,8 @@ def main() -> None:
         entity_layout=entity_layout,
         factorized_actions=(args.action_head_mode == 'factorized'),
         comm_agg=args.comm_agg,
+        use_edge_geo=(not args.no_edge_geo),
+        fusion_mode=args.fusion_mode,
     ).to(device)
     trainer = PPOTrainer(
         policy,
