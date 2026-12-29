@@ -1645,6 +1645,10 @@ class PPOTrainer:
             alpha_d = comm_alpha.detach()
             last_stats['comm_alpha_abs_mean'] = float(alpha_d.abs().mean().item())
             last_stats['comm_alpha_mean'] = float(alpha_d.mean().item())
+        comm_mem_decay = getattr(self.policy, 'comm_mem_decay', None)
+        if comm_mem_decay is not None:
+            gamma_d = torch.sigmoid(comm_mem_decay.detach())
+            last_stats['comm_mem_gamma_mean'] = float(gamma_d.mean().item())
         if self.safety_pid is not None:
             observed_collision_rate = last_stats['agent_collision_step_rate']
             safety_violation = observed_collision_rate - self.safety_pid.budget

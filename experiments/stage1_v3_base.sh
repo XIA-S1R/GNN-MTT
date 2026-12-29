@@ -301,6 +301,7 @@ COMM_AGG="${COMM_AGG:-attention}"
 FIXED_GRAPH_DENSITY="${FIXED_GRAPH_DENSITY:-}"
 COMM_BUDGET="${COMM_BUDGET:-}"
 COMM_WARMUP_ITERS="${COMM_WARMUP_ITERS:-}"
+USE_COMM_MEMORY="${USE_COMM_MEMORY:-0}"
 extra_graph_args=()
 if [[ -n "$FIXED_GRAPH_DENSITY" ]]; then
   extra_graph_args+=(--fixed-graph-density "$FIXED_GRAPH_DENSITY")
@@ -310,6 +311,9 @@ if [[ -n "$COMM_BUDGET" ]]; then
 fi
 if [[ -n "$COMM_WARMUP_ITERS" ]]; then
   extra_graph_args+=(--comm-warmup-iterations "$COMM_WARMUP_ITERS")
+fi
+if [[ "$USE_COMM_MEMORY" == "1" || "$USE_COMM_MEMORY" == "true" ]]; then
+  extra_graph_args+=(--use-comm-memory)
 fi
 
 CONFIG="${CONFIG:-MATE-4v8-9-mobile.yaml}"

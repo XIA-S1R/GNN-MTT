@@ -1730,6 +1730,178 @@ class SplitHeadTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(info['agent_safety_cost']).all())
             hidden = out.next_hidden
 
+    def test_pulse_and_hold_comm_memory_parity_reset_and_grads(self) -> None:
+        torch.manual_seed(111)
+        config = load_config('MATE-4v8-9-mobile-hard.yaml', max_episode_steps=16)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=51, hide_obs_progress=True)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        pol = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=16,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+        )
+        self.assertEqual(pol.state_dim, 2 * 16 + 1)
+
+        steps, batch, agents, hdim = 7, 2, env.num_cameras, 16
+        obs_seq = torch.randn(steps, batch, agents, env.observation_dim)
+        act_seq = torch.randint(0, 25, (steps, batch, agents, 2))
+        noise_seq = torch.randn(steps, batch, agents * (agents - 1), 2)
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[3, 0] = True
+        init_state = torch.cat(
+            (
+                torch.randn(batch, agents, hdim) * 0.2,
+                torch.randn(batch, agents, hdim) * 0.3,
+                torch.tensor([[[1.0]] * agents, [[0.0]] * agents]),
+            ),
+            dim=-1,
+        )
+
+        # (1) Forward + backward parity: sequence parallel scan vs step-by-step loop.
+        pol.zero_grad()
+        seq_out = pol.evaluate_actions_sequence(
+            obs_seq, act_seq, init_state, dones=dones, gumbel_noise=noise_seq
+        )
+        loss_seq = (
+            seq_out.log_prob_pan_zoom.sum()
+            + 0.7 * seq_out.log_prob_movement.sum()
+            + 0.3 * seq_out.message.pow(2).sum()
+        )
+        loss_seq.backward()
+        seq_grads = {
+            name: p.grad.detach().clone()
+            for name, p in pol.named_parameters()
+            if p.grad is not None
+        }
+
+        pol.zero_grad()
+        h = init_state
+        prev_done = torch.zeros(batch, dtype=torch.bool)
+        lp_pz, lp_mv, msgs, next_states, hiddens = [], [], [], [], []
+        for t in range(steps):
+            o = pol.evaluate_actions(
+                obs_seq[t], act_seq[t], h, reset_mask=prev_done, gumbel_noise=noise_seq[t]
+            )
+            lp_pz.append(o.log_prob_pan_zoom)
+            lp_mv.append(o.log_prob_movement)
+            msgs.append(o.message)
+            next_states.append(o.next_hidden)
+            hiddens.append(o.hidden)
+            h = o.next_hidden
+            prev_done = dones[t]
+        loss_step = (
+            torch.stack(lp_pz).sum()
+            + 0.7 * torch.stack(lp_mv).sum()
+            + 0.3 * torch.stack(msgs).pow(2).sum()
+        )
+        loss_step.backward()
+        self.assertTrue(torch.allclose(seq_out.log_prob_pan_zoom, torch.stack(lp_pz), atol=1e-5, rtol=1e-4))
+        self.assertTrue(torch.allclose(seq_out.log_prob_movement, torch.stack(lp_mv), atol=1e-5, rtol=1e-4))
+        self.assertTrue(torch.allclose(seq_out.message, torch.stack(msgs), atol=1e-5, rtol=1e-4))
+        self.assertTrue(torch.allclose(seq_out.next_hidden, torch.stack(next_states), atol=1e-5, rtol=1e-4))
+        self.assertTrue(torch.allclose(seq_out.hidden, torch.stack(hiddens), atol=1e-5, rtol=1e-4))
+        self.assertEqual(tuple(seq_out.hidden.shape), (steps, batch, agents, hdim))
+        self.assertEqual(tuple(seq_out.next_hidden.shape), (steps, batch, agents, 2 * hdim + 1))
+
+        for name in (
+            'comm_mem_gate.weight',
+            'comm_mem_gate.bias',
+            'comm_mem_decay',
+            'comm_alpha',
+            'scheduler.edge_mlp.0.weight',
+        ):
+            self.assertIn(name, seq_grads)
+            p_grad = dict(pol.named_parameters())[name].grad
+            self.assertIsNotNone(p_grad)
+            self.assertTrue(torch.allclose(seq_grads[name], p_grad, atol=1e-4, rtol=1e-3), f'grad mismatch on {name}')
+
+        # (2) Pulse persistence (~0.9^k decay, has_mem=1.0) & exact reset to 0.0.
+        pol.eval()
+        with torch.no_grad():
+            pol.scheduler.freeze_full_graph = True
+            pol.scheduler.force_zero_graph = False
+            o0 = pol(obs_seq[0], hidden=pol.initial_hidden(batch, agents), deterministic=True)
+            _, mem0, hm0 = pol._unpack_state(o0.next_hidden)
+            self.assertGreater(float(mem0.abs().max()), 1e-4)
+            self.assertTrue(torch.allclose(hm0, torch.ones_like(hm0)))
+
+            pol.scheduler.freeze_full_graph = False
+            pol.scheduler.force_zero_graph = True
+            gamma = torch.sigmoid(pol.comm_mem_decay).view(1, 1, hdim)
+            h_cur = o0.next_hidden
+            for k in range(1, 4):
+                ok = pol(obs_seq[k], hidden=h_cur, deterministic=True)
+                _, mem_k, hm_k = pol._unpack_state(ok.next_hidden)
+                self.assertTrue(torch.allclose(mem_k, mem0 * (gamma ** k), atol=1e-5, rtol=1e-4))
+                self.assertTrue(torch.allclose(hm_k, torch.ones_like(hm_k)))
+                h_cur = ok.next_hidden
+
+            # Reset env 0 -> exact zero memory and has_mem under zero graph.
+            o_rst = pol(
+                obs_seq[4],
+                hidden=h_cur,
+                reset_mask=torch.tensor([True, False]),
+                deterministic=True,
+            )
+            _, mem_rst, hm_rst = pol._unpack_state(o_rst.next_hidden)
+            self.assertEqual(float(mem_rst[0].abs().max()), 0.0)
+            self.assertEqual(float(hm_rst[0].abs().max()), 0.0)
+            self.assertGreater(float(mem_rst[1].abs().max()), 1e-4)
+
+        # (3) force_zero_graph from initial zero state has exact zero leakage.
+        pol.train()
+        pol.zero_grad()
+        pol.scheduler.force_zero_graph = True
+        pol.scheduler.freeze_full_graph = False
+        oz = pol.evaluate_actions_sequence(
+            obs_seq[:3], act_seq[:3], pol.initial_hidden(batch, agents), dones=dones[:3], gumbel_noise=noise_seq[:3]
+        )
+        self.assertEqual(float(oz.message.abs().max()), 0.0)
+        _, mem_z, hm_z = pol._unpack_state(oz.next_hidden)
+        self.assertEqual(float(mem_z.abs().max()), 0.0)
+        self.assertEqual(float(hm_z.abs().max()), 0.0)
+        oz.log_prob.sum().backward()
+        self.assertTrue(pol.comm_alpha.grad is None or float(pol.comm_alpha.grad.abs().max()) == 0.0)
+        self.assertTrue(pol.comm_mem_decay.grad is None or float(pol.comm_mem_decay.grad.abs().max()) == 0.0)
+        self.assertTrue(pol.comm_mem_gate.weight.grad is None or float(pol.comm_mem_gate.weight.grad.abs().max()) == 0.0)
+
+        # (4) Zero-shot 4v8 -> 8v16 compatibility with use_comm_memory=True.
+        cfg8 = load_config('MATE-8v16-9-mobile-rand.yaml', max_episode_steps=4)
+        env8 = TorchMultiCamera(cfg8, num_envs=1, device='cpu', seed=53, hide_obs_progress=True)
+        pol8 = CommunicationPolicy(
+            env8.observation_dim,
+            hidden_dim=16,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=(env8.num_cameras, env8.env.num_targets, env8.env.num_obstacles),
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+        )
+        pol8.load_state_dict(pol.state_dict())
+        pol8.eval()
+        with torch.no_grad():
+            o8 = pol8(env8.reset(), deterministic=True)
+        self.assertTrue(torch.isfinite(o8.logits).all())
+        self.assertEqual(tuple(o8.next_hidden.shape), (1, env8.num_cameras, 2 * 16 + 1))
+
+        # (5) PPOTrainer.train_iteration(4) logs finite comm_mem_gamma_mean & comm_alpha_abs_mean.
+        pol.train()
+        pol.scheduler.force_zero_graph = False
+        pol.scheduler.freeze_full_graph = True
+        trainer = PPOTrainer(pol, env, learning_rate=1e-3, ppo_epochs=1, num_minibatches=1)
+        stats = trainer.train_iteration(4)
+        self.assertIn('comm_mem_gamma_mean', stats)
+        self.assertIn('comm_alpha_abs_mean', stats)
+        self.assertTrue(torch.isfinite(torch.tensor(stats['comm_mem_gamma_mean'])))
+        self.assertTrue(torch.isfinite(torch.tensor(stats['comm_alpha_abs_mean'])))
+        self.assertAlmostEqual(stats['comm_mem_gamma_mean'], float(torch.sigmoid(torch.tensor(2.2))), places=2)
+
 
 if __name__ == '__main__':
     unittest.main()

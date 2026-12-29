@@ -109,6 +109,7 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
     )
     use_edge_geo = 'message_aggregator.edge_key.weight' in policy_state
     fusion_mode = 'rezero' if 'comm_alpha' in policy_state else 'legacy'
+    use_comm_memory = 'comm_mem_gate.weight' in policy_state
     policy = CommunicationPolicy(
         env.observation_dim,
         hidden_dim=hidden_dim,
@@ -118,6 +119,7 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
         comm_agg=run_args.get("comm_agg", "attention"),
         use_edge_geo=use_edge_geo,
         fusion_mode=fusion_mode,
+        use_comm_memory=use_comm_memory,
     ).to(device)
     policy.load_state_dict(policy_state)
     graph_mode = run_args.get("graph_mode", "learned")

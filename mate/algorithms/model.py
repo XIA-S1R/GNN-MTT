@@ -20,6 +20,24 @@ __all__ = [
 ]
 
 
+def _parallel_linear_scan(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Compute ``y[t] = a[t] * y[t - 1] + b[t]`` (``y[-1] = 0``) along dim 0 in O(log T).
+
+    Strictly out-of-place so PyTorch autograd tracks gradients cleanly without version errors.
+    """
+
+    steps = a.size(0)
+    if steps <= 1:
+        return b
+    offset = 1
+    while offset < steps:
+        new_a = torch.cat((a[:offset], a[offset:] * a[:-offset]), dim=0)
+        new_b = torch.cat((b[:offset], a[offset:] * b[:-offset] + b[offset:]), dim=0)
+        a, b = new_a, new_b
+        offset *= 2
+    return b
+
+
 def _run_gru_sequence(
     gru: nn.GRU,
     inputs: torch.Tensor,
@@ -768,6 +786,7 @@ class CommunicationPolicy(nn.Module):
         comm_agg: str = 'attention',
         use_edge_geo: bool = True,
         fusion_mode: str = 'rezero',
+        use_comm_memory: bool = False,
     ):
         super().__init__()
         if observation_dim <= 0 or hidden_dim <= 0 or gat_dim <= 0 or action_dim <= 0:
@@ -780,6 +799,8 @@ class CommunicationPolicy(nn.Module):
         self.factorized_actions = bool(factorized_actions)
         self.use_edge_geo = bool(use_edge_geo)
         self.fusion_mode = fusion_mode
+        self.use_comm_memory = bool(use_comm_memory)
+        self.state_dim = (2 * self.hidden_dim + 1) if self.use_comm_memory else self.hidden_dim
         if self.factorized_actions:
             levels = int(round(math.sqrt(self.action_dim)))
             if levels < 2 or levels * levels != self.action_dim:
@@ -853,6 +874,15 @@ class CommunicationPolicy(nn.Module):
             self.comm_x_norm = None
             self.comm_fusion = None
             self.comm_alpha = None
+        if self.use_comm_memory:
+            # Receiver-side Pulse-and-Hold memory: writes on incoming messages and holds with
+            # learnable per-channel decay gamma = sigmoid(comm_mem_decay) (init ~0.90).
+            self.comm_mem_gate = nn.Linear(feature_dim, hidden_dim)
+            nn.init.constant_(self.comm_mem_gate.bias, 1.0)
+            self.comm_mem_decay = nn.Parameter(torch.full((hidden_dim,), 2.2))
+        else:
+            self.comm_mem_gate = None
+            self.comm_mem_decay = None
         self.policy_head = nn.Linear(hidden_dim, head_out_dim)
         self.movement_head = nn.Linear(hidden_dim, head_out_dim)
         # No value heads: the actor is a pure decentralised policy. Everything the critic
@@ -866,10 +896,18 @@ class CommunicationPolicy(nn.Module):
         return torch.zeros(
             batch_size,
             agents,
-            self.hidden_dim,
+            self.state_dim,
             device=parameter.device if device is None else device,
             dtype=parameter.dtype if dtype is None else dtype,
         )
+
+    def _unpack_state(
+        self, state: torch.Tensor
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if not self.use_comm_memory:
+            return state, None, None
+        h, mem, has_mem = torch.split(state, (self.hidden_dim, self.hidden_dim, 1), dim=-1)
+        return h, mem, has_mem
 
     @staticmethod
     def _reset_hidden(hidden: torch.Tensor, reset_mask: Optional[torch.Tensor]) -> torch.Tensor:
@@ -911,11 +949,14 @@ class CommunicationPolicy(nn.Module):
         hidden: torch.Tensor,
         message: torch.Tensor,
         graph: Optional[torch.Tensor] = None,
+        has_msg_override: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.fusion_mode == 'legacy':
             return hidden + self.post_comm_fusion(torch.cat((hidden, message), dim=-1))
         h_base = self.self_base_norm(hidden + self.self_fusion(hidden))
-        if graph is not None:
+        if has_msg_override is not None:
+            has_msg = has_msg_override.to(hidden.dtype)
+        elif graph is not None:
             has_msg = graph.sum(dim=-1, keepdim=True).clamp(0.0, 1.0).to(hidden.dtype)
         else:
             has_msg = (message.abs().sum(dim=-1, keepdim=True) > 0).to(hidden.dtype)
@@ -943,22 +984,23 @@ class CommunicationPolicy(nn.Module):
         batch, agents, _ = observation.shape
         if hidden is None:
             hidden = self.initial_hidden(batch, agents, device=observation.device, dtype=observation.dtype)
-        if tuple(hidden.shape) != (batch, agents, self.hidden_dim):
+        if tuple(hidden.shape) != (batch, agents, self.state_dim):
             raise ValueError(
-                f'hidden must have shape {(batch, agents, self.hidden_dim)}, got {tuple(hidden.shape)}.'
+                f'hidden must have shape {(batch, agents, self.state_dim)}, got {tuple(hidden.shape)}.'
             )
         hidden = self._reset_hidden(hidden.to(observation), reset_mask)
+        init_h, init_mem, init_has_mem = self._unpack_state(hidden)
         encoded = self.observation_encoder(observation)
         _, next_h = self.gru(
             encoded.reshape(1, batch * agents, self.hidden_dim),
-            hidden.reshape(1, batch * agents, self.hidden_dim),
+            init_h.reshape(1, batch * agents, self.hidden_dim).contiguous(),
         )
-        next_hidden = next_h.squeeze(0).view(batch, agents, self.hidden_dim)
-        graph_features = self.gat(next_hidden)
+        next_h = next_h.squeeze(0).view(batch, agents, self.hidden_dim)
+        graph_features = self.gat(next_h)
         agent_positions = self._extract_agent_positions(observation)
         edge_geo = (
             self._compute_edge_geometry(
-                agent_positions, batch, agents, next_hidden.device, next_hidden.dtype
+                agent_positions, batch, agents, next_h.device, next_h.dtype
             )
             if self.use_edge_geo
             else None
@@ -970,17 +1012,36 @@ class CommunicationPolicy(nn.Module):
             agent_positions=agent_positions,
             edge_geo=edge_geo,
         )
-        message = self.message_aggregator(next_hidden, graph, edge_geo=edge_geo)
-        decision_features = self._fuse_decision_features(next_hidden, message, graph=graph)
+        message = self.message_aggregator(next_h, graph, edge_geo=edge_geo)
+        if self.use_comm_memory:
+            has_msg = graph.sum(dim=-1, keepdim=True).clamp(0.0, 1.0).to(next_h.dtype)
+            write_gate = torch.sigmoid(
+                self.comm_mem_gate(torch.cat((next_h, message), dim=-1))
+            )
+            u = has_msg * write_gate
+            gamma = torch.sigmoid(self.comm_mem_decay).to(next_h.dtype).view(1, 1, self.hidden_dim)
+            next_mem = (1.0 - u) * gamma * init_mem + u * message
+            next_has_mem = (1.0 - has_msg) * init_has_mem + has_msg
+            effective_msg = next_mem
+            has_msg_override = next_has_mem
+            next_state = torch.cat((next_h, next_mem, next_has_mem), dim=-1)
+        else:
+            effective_msg = message
+            has_msg_override = None
+            next_state = next_h
+        decision_features = self._fuse_decision_features(
+            next_h, effective_msg, graph=graph, has_msg_override=has_msg_override
+        )
         logits = torch.stack(
             (self.policy_head(decision_features), self.movement_head(decision_features)), dim=-2
         )
         value = None
         return (
-            next_hidden,
+            next_state,
+            next_h,
             graph_features,
             graph,
-            message,
+            effective_msg,
             logits,
             value,
             gumbel_noise,
@@ -1082,7 +1143,8 @@ class CommunicationPolicy(nn.Module):
         gumbel_noise: Optional[torch.Tensor] = None,
     ) -> PolicyOutput:
         (
-            next_hidden,
+            next_state,
+            next_h,
             graph_features,
             graph,
             message,
@@ -1119,11 +1181,11 @@ class CommunicationPolicy(nn.Module):
             entropy_pan_zoom=entropy_pan_zoom,
             entropy_movement=entropy_movement,
             value=value,
-            next_hidden=next_hidden,
+            next_hidden=next_state,
             graph=graph,
             graph_density=graph_density,
             message=message,
-            hidden=next_hidden,
+            hidden=next_h,
             graph_features=graph_features,
             gumbel_noise=gumbel_noise,
             logits=joint_logits,
@@ -1140,7 +1202,8 @@ class CommunicationPolicy(nn.Module):
         gumbel_noise: Optional[torch.Tensor] = None,
     ) -> PolicyOutput:
         (
-            next_hidden,
+            next_state,
+            next_h,
             graph_features,
             graph,
             message,
@@ -1177,11 +1240,11 @@ class CommunicationPolicy(nn.Module):
             entropy_pan_zoom=entropy_pan_zoom,
             entropy_movement=entropy_movement,
             value=value,
-            next_hidden=next_hidden,
+            next_hidden=next_state,
             graph=graph,
             graph_density=graph_density,
             message=message,
-            hidden=next_hidden,
+            hidden=next_h,
             graph_features=graph_features,
             gumbel_noise=gumbel_noise,
             logits=joint_logits,
@@ -1221,11 +1284,12 @@ class CommunicationPolicy(nn.Module):
             )
         else:
             hidden = torch.as_tensor(initial_hidden, device=observations.device, dtype=observations.dtype)
-            if tuple(hidden.shape) != (batch, agents, self.hidden_dim):
+            if tuple(hidden.shape) != (batch, agents, self.state_dim):
                 raise ValueError(
-                    f'initial_hidden must have shape {(batch, agents, self.hidden_dim)}, '
+                    f'initial_hidden must have shape {(batch, agents, self.state_dim)}, '
                     f'got {tuple(hidden.shape)}.'
                 )
+        init_h, init_mem, init_has_mem = self._unpack_state(hidden)
 
         step_resets: Optional[torch.Tensor] = None
         if dones is not None and steps > 1:
@@ -1243,7 +1307,7 @@ class CommunicationPolicy(nn.Module):
         hidden_seq = _run_gru_sequence(
             self.gru,
             encoded_steps,
-            hidden,
+            init_h,
             batch=batch,
             step_resets=step_resets,
         ).view(steps, batch, agents, self.hidden_dim)
@@ -1284,7 +1348,45 @@ class CommunicationPolicy(nn.Module):
             edge_geo=edge_geo,
         )
         message = self.message_aggregator(flat_hidden, graph, edge_geo=edge_geo)
-        decision_features = self._fuse_decision_features(flat_hidden, message, graph=graph)
+        if self.use_comm_memory:
+            graph_seq = graph.view(steps, batch, agents, agents)
+            msg_seq = message.view(steps, batch, agents, self.hidden_dim)
+            has_msg_seq = graph_seq.sum(dim=-1, keepdim=True).clamp(0.0, 1.0).to(hidden_seq.dtype)
+            write_gate = torch.sigmoid(
+                self.comm_mem_gate(torch.cat((hidden_seq, msg_seq), dim=-1))
+            )
+            u_seq = has_msg_seq * write_gate
+            gamma = torch.sigmoid(self.comm_mem_decay).to(hidden_seq.dtype).view(
+                1, 1, 1, self.hidden_dim
+            )
+            a_mem = (1.0 - u_seq) * gamma
+            b_mem = u_seq * msg_seq
+            a_hm = 1.0 - has_msg_seq
+            b_hm = has_msg_seq
+            if step_resets is not None and steps > 1:
+                keep = (~step_resets[:-1]).to(hidden_seq.dtype).view(steps - 1, batch, 1, 1)
+                a_mem = torch.cat((a_mem[:1], a_mem[1:] * keep), dim=0)
+                a_hm = torch.cat((a_hm[:1], a_hm[1:] * keep), dim=0)
+            b_mem0 = b_mem[:1] + a_mem[:1] * init_mem.unsqueeze(0)
+            b_hm0 = b_hm[:1] + a_hm[:1] * init_has_mem.unsqueeze(0)
+            if steps > 1:
+                b_mem = torch.cat((b_mem0, b_mem[1:]), dim=0)
+                b_hm = torch.cat((b_hm0, b_hm[1:]), dim=0)
+            else:
+                b_mem = b_mem0
+                b_hm = b_hm0
+            mem_seq = _parallel_linear_scan(a_mem, b_mem)
+            has_mem_seq = _parallel_linear_scan(a_hm, b_hm)
+            effective_msg = mem_seq.reshape(flat_batch, agents, self.hidden_dim)
+            has_msg_override = has_mem_seq.reshape(flat_batch, agents, 1)
+            next_state_seq = torch.cat((hidden_seq, mem_seq, has_mem_seq), dim=-1)
+        else:
+            effective_msg = message
+            has_msg_override = None
+            next_state_seq = hidden_seq
+        decision_features = self._fuse_decision_features(
+            flat_hidden, effective_msg, graph=graph, has_msg_override=has_msg_override
+        )
         logits = torch.stack(
             (self.policy_head(decision_features), self.movement_head(decision_features)), dim=-2
         )
@@ -1320,10 +1422,10 @@ class CommunicationPolicy(nn.Module):
             entropy_pan_zoom=entropy_pan_zoom.view(steps, batch, agents),
             entropy_movement=entropy_movement.view(steps, batch, agents),
             value=value,
-            next_hidden=hidden_seq,
+            next_hidden=next_state_seq,
             graph=graph.view(steps, batch, agents, agents),
             graph_density=graph_density.view(steps, batch),
-            message=message.view(steps, batch, agents, self.hidden_dim),
+            message=effective_msg.view(steps, batch, agents, self.hidden_dim),
             hidden=hidden_seq,
             graph_features=graph_features.view(steps, batch, agents, -1),
             gumbel_noise=flat_noise.view(steps, batch, agents * (agents - 1), 2),

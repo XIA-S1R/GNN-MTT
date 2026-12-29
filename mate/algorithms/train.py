@@ -588,6 +588,11 @@ def main() -> None:
         help='post-comm fusion mode: isomorphic self residual + LN-aligned ReZero gate or legacy residual MLP',
     )
     parser.add_argument(
+        '--use-comm-memory',
+        action='store_true',
+        help='enable receiver-side Pulse-and-Hold cross-step message memory with learnable decay',
+    )
+    parser.add_argument(
         '--encoder-type',
         choices=('entity', 'mlp'),
         default='entity',
@@ -772,6 +777,7 @@ def main() -> None:
         comm_agg=args.comm_agg,
         use_edge_geo=(not args.no_edge_geo),
         fusion_mode=args.fusion_mode,
+        use_comm_memory=args.use_comm_memory,
     ).to(device)
     trainer = PPOTrainer(
         policy,

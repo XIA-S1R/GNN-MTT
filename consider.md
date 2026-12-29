@@ -401,9 +401,11 @@ v4a（`EntityCentricEncoder`）在 250 轮将碰障率 `step_rate` 从 `0.423` �
 
 `S0` 与 `S6` 的诊断（`S6 Full-Graph` `x_i` 编码未见目标世界坐标 `R²=+0.314` 却被 `||z-h||=34.29` 淹没至 `+0.063`，`freeze=30` 引爆 `KL>0.06=151/1200` 与双象限塌缩）表明，**必须先疏通通信表征与融合管道、打穿 `S6` `Full-Graph` 相对 `NoComm (0.549)` 的净增益，再以无预算动态图（`freeze=150–200`）自发涌现双峰稀疏图**。
 
-- **已于 2026-12-29 Step 1 落地（移入 [Newthoughts.md](file:///c:/XIA_SIR/研二资料/matev2/Newthoughts.md) §7.15）**：
+- **已于 2026-12-29 Step 1 落地并验收通过（移入 [Newthoughts.md](file:///c:/XIA_SIR/研二资料/matev2/Newthoughts.md) §7.15）**：
   1. **空间维度：边条件相对位姿注意力**（5 维 $e_{ij} = [\Delta x_{ij}, \Delta y_{ij}, d_{ij}, u_{x,ij}, u_{y,ij}]$ 注入 `MaskedSelfAttention` Key/Value，断边 $g_{ij}=0$ 前硬掩码清零，并同步接入 `GraphScheduler`）。
   2. **优化维度：同构单机残差 + `LN` 对齐 ReZero 门控融合**（`NoComm` 与 `Full` 共享 `h_base = LN(h + f_self(LN(h)))`，通信支路 `delta_comm = LN(f_comm([LN_h(h), LN_x(x)]))` 由可学习门控 `alpha` 初始化 `0.1` 与 `has_msg_i` 接入，避免 `||z-h||` 膨胀淹没 `x_i`）。
-- **保留待 Step 2 按验收结果启用**：
-  3. **时间维度：接收端解耦门控脉冲记忆（§12.3 方案 A，Pulse-and-Hold Memory）**：待 Step 1 达标后叠加，赋能长程跨区拦截与无预算动态图断边保持。
-  4. **零人工语义辅助后手：CTDE 价值对齐辅助头**：仅当 Step 1 探针恢复至 `+0.25–0.30+` 但 `succ` 仍卡在 `0.56–0.58`（类似 `CommNet` “信息存在但策略不会用”的表征–策略死锁）时启用，训练期挂轻线性头回归 `V_task(s_t).detach()`、测试期丢弃。
+  - **Step 1 同构双跑结果（`S6`, `64 局, seed=200000`）**：`Full-v6` (`9kwclu4y`) `best@1150 ORIG=1160.9, succ=0.656` / `latest@1200 succ=0.661, ovl=3.7%`（达 `ORACLE_V2 1187.3` 的 **`97.8%`**）vs `NoComm-v6` (`r4iwgq39`) `best@1170 ORIG=955.2, succ=0.560` / `latest@1200 succ=0.552`，同构净增益 **`+9.6 ~ +10.9 pp / +205.7 ~ +216.7 ORIG`**；`Full-v6` 推理断网暴跌 `-18.8 pp / -400.2 ORIG`，高分通过验收。
+- **已于 2026-12-29 Step 2 落地（移入 [Newthoughts.md](file:///c:/XIA_SIR/研二资料/matev2/Newthoughts.md) §7.16）**：
+  3. **时间维度：接收端解耦门控脉冲记忆（§12.3 方案 A，Pulse-and-Hold Memory）**：以 `--use-comm-memory`（默认关闭）与 $O(\log T)$ 并行线性扫描接入，配合 Option C 无预算三连发队列（`hard-ours-v6-r1` → `hard-full-v6-mem-r1` → `hard-ours-v6-mem-r1`）检验稀疏图与脉冲记忆是否反超 `Full-v6`。
+- **仅作通用储备（`S6` 暂无需启用）**：
+  4. **零人工语义辅助后手：CTDE 价值对齐辅助头**：因纯 RL 在 `S6 Full-v6` 上已达 `0.661`（`97.8%` Oracle `ORIG`），未触发“表征–策略死锁”；保留为其他强局部观测任务（如 `S8 8v16`）的通用储备。
