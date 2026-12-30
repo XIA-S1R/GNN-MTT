@@ -2,10 +2,11 @@
 set -uo pipefail
 
 # Unattended 2-run Option 1 queue for S6 v6.1 (MATE-4v8-9-mobile-hard.yaml)
-# Uses default --comm-x-norm-mode soft_rms (c=1.0) + Bug #1 O(g^2) Pulse-and-Hold fix.
+# Uses default --comm-x-norm-mode soft_rms (c=1.0) + Bug #1 O(g^2) Pulse-and-Hold fix
+# + AdamW decoupled weight decay (prevents scheduler coupled-L2 weight annihilation).
 # NO comm_budget.
 # Jobs (~4.6h total):
-#   1. hard-ours-v61-mem-r1  (learned, freeze=150, USE_COMM_MEMORY=1)
+#   1. hard-ours-v61-mem-r2  (learned, freeze=150, USE_COMM_MEMORY=1)
 #   2. hard-full-v61-mem-r1  (full,    freeze=30,  USE_COMM_MEMORY=1)
 # Usage:
 #   nohup setsid bash experiments/run_s6_v61_opt1_queue.sh > runs/s6_v61_opt1_queue_seed0.log 2>&1 < /dev/null &
@@ -81,7 +82,7 @@ run_job() {
 
 echo "[$(date '+%F %T')] === S6 v6.1 Option 1 Queue BEGIN (ITERS=${ITERS}, SEED=${SEED}, CONFIG=${CONFIG}, LR=${LR_START}->${LR_END}) ==="
 
-run_job "hard-ours-v61-mem-r1" "learned" "150"
+run_job "hard-ours-v61-mem-r2" "learned" "150"
 run_job "hard-full-v61-mem-r1" "full"    "30"
 
 echo "[$(date '+%F %T')] === S6 v6.1 Option 1 Queue SUMMARY ==="

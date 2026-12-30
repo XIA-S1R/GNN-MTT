@@ -2009,6 +2009,50 @@ class SplitHeadTests(unittest.TestCase):
         self.assertGreater(float((xs.grad * xs).sum().abs()), 1e-2)
         self.assertTrue(torch.isfinite(euler))
 
+    def test_scheduler_adamw_preserves_weights_under_tiny_grads(self) -> None:
+        torch.manual_seed(117)
+        config = load_config('MATE-4v8-9-mobile-hard.yaml', max_episode_steps=8)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=67, hide_obs_progress=True)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        pol = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=16,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+            comm_x_norm_mode='soft_rms',
+        )
+        trainer = PPOTrainer(
+            pol,
+            env,
+            learning_rate=7e-4,
+            scheduler_lr=2e-4,
+            scheduler_weight_decay=1e-4,
+            ppo_epochs=1,
+            num_minibatches=1,
+        )
+        self.assertIsInstance(trainer.optimizer, torch.optim.AdamW)
+        self.assertIsInstance(trainer.critic_optimizer, torch.optim.AdamW)
+        self.assertEqual(len(trainer.optimizer.param_groups), 2)
+        self.assertEqual(trainer.optimizer.param_groups[0]['weight_decay'], 0.0)
+        self.assertEqual(trainer.optimizer.param_groups[1]['weight_decay'], 1e-4)
+        self.assertEqual(trainer.critic_optimizer.param_groups[0]['weight_decay'], 0.0)
+
+        w0_init = float(pol.scheduler.edge_mlp[0].weight.detach().norm())
+        w2_init = float(pol.scheduler.edge_mlp[2].weight.detach().norm())
+        for _ in range(300):
+            trainer.optimizer.zero_grad(set_to_none=True)
+            for p in pol.scheduler.parameters():
+                p.grad = torch.full_like(p, 1e-7)
+            trainer.optimizer.step()
+        w0_after = float(pol.scheduler.edge_mlp[0].weight.detach().norm())
+        w2_after = float(pol.scheduler.edge_mlp[2].weight.detach().norm())
+        self.assertGreater(w0_after, 0.99 * w0_init)
+        self.assertGreater(w2_after, 0.99 * w2_init)
+
 
 if __name__ == '__main__':
     unittest.main()

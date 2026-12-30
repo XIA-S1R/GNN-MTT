@@ -15,7 +15,10 @@ from mate.algorithms.model import CentralizedCritic, CommunicationPolicy
 __all__ = ['PPOTrainer', 'PIDLagrangian', 'ReturnScaler', 'ValueNorm', 'RolloutBuffer', 'compute_gae']
 
 
-def _make_adam(params_or_groups, **kwargs) -> torch.optim.Adam:
+def _make_adam(params_or_groups, **kwargs) -> torch.optim.AdamW:
+    # Use decoupled weight decay (AdamW) with explicit 0.0 default so trunk/critic stay
+    # unregularized while the scheduler's 1e-4 decay cannot annihilate small-grad ReLU layers.
+    kwargs.setdefault('weight_decay', 0.0)
     items = list(params_or_groups)
     tensors = []
     for item in items:
@@ -27,10 +30,10 @@ def _make_adam(params_or_groups, **kwargs) -> torch.optim.Adam:
         isinstance(t, torch.Tensor) and t.is_cuda and t.is_floating_point() for t in tensors
     ):
         try:
-            return torch.optim.Adam(items, fused=True, **kwargs)
+            return torch.optim.AdamW(items, fused=True, **kwargs)
         except (RuntimeError, TypeError):
             pass
-    return torch.optim.Adam(items, **kwargs)
+    return torch.optim.AdamW(items, **kwargs)
 
 
 def _per_agent(flags: torch.Tensor, reference: torch.Tensor, name: str) -> torch.Tensor:
