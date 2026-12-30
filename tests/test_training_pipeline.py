@@ -1902,6 +1902,113 @@ class SplitHeadTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(torch.tensor(stats['comm_alpha_abs_mean'])))
         self.assertAlmostEqual(stats['comm_mem_gamma_mean'], float(torch.sigmoid(torch.tensor(2.2))), places=2)
 
+    def test_v61_soft_rms_and_pulse_mem_first_order_neighbor_grads(self) -> None:
+        from mate.algorithms.model import SoftRMSNorm
+
+        torch.manual_seed(113)
+        config = load_config('MATE-4v8-9-mobile-hard.yaml', max_episode_steps=16)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=61, hide_obs_progress=True)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        hdim = 16
+        pol = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=hdim,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+            comm_x_norm_mode='soft_rms',
+        )
+        pol_ln = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=hdim,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+            comm_x_norm_mode='layernorm',
+        )
+        # Checkpoint auto-detect contract.
+        self.assertNotIn('comm_x_norm.weight', pol.state_dict())
+        self.assertIn('comm_x_norm.weight', pol_ln.state_dict())
+
+        # SoftRMSNorm(c=1.0): unit slope at 0, bounded RMS <= 1.0 for large inputs.
+        norm = SoftRMSNorm(c=1.0)
+        x_zero = torch.zeros(2, hdim, requires_grad=True)
+        y_zero = norm(x_zero)
+        y_zero.sum().backward()
+        self.assertTrue(torch.allclose(x_zero.grad, torch.ones_like(x_zero)))
+        x_big = torch.randn(8, hdim) * 100.0
+        y_big_rms = norm(x_big).pow(2).mean(dim=-1).sqrt()
+        self.assertTrue((y_big_rms <= 1.0 + 1e-6).all())
+
+        # At 0_edges with non-zero init_mem & init_has_mem=1.0, grads w.r.t. g_ij must be
+        # neighbor-specific (distinct), finite, and bounded (no 1/sqrt(eps) explosion).
+        pol.eval()
+        obs = env.reset()
+        with torch.no_grad():
+            enc = pol.observation_encoder(obs)
+            _, nh = pol.gru(enc.reshape(1, 2 * 4, hdim), torch.zeros(1, 2 * 4, hdim))
+            h = nh.view(2, 4, hdim)
+            pos = pol._extract_agent_positions(obs)
+            geo = pol._compute_edge_geometry(pos, 2, 4, h.device, h.dtype)
+        init_mem = torch.randn(2, 4, hdim) * 0.5
+        init_hm = torch.ones(2, 4, 1)
+        w_tgt = torch.randn(2, 4, hdim)
+        g = torch.zeros(2, 4, 4, requires_grad=True)
+        m = pol.message_aggregator(h, g, edge_geo=geo)
+        has_msg = g.sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
+        wg = torch.sigmoid(pol.comm_mem_gate(torch.cat((h, m), dim=-1)))
+        u_dec = has_msg.detach() * wg
+        gamma = torch.sigmoid(pol.comm_mem_decay).view(1, 1, hdim)
+        nmem = (1.0 - u_dec) * gamma * init_mem + wg * m
+        nhm = (1.0 - has_msg) * init_hm + has_msg
+        z = pol._fuse_decision_features(h, nmem, graph=g, has_msg_override=nhm)
+        (z[:, 0] * w_tgt[:, 0]).sum().backward()
+        g0 = g.grad[0, 0, 1:]
+        self.assertTrue(torch.isfinite(g0).all())
+        self.assertLess(float(g0.abs().max()), 50.0)
+        self.assertGreater(float(g0.max() - g0.min()), 1e-4)
+
+        # Verify sequence path matches single-step gradients with v6.1 fixes.
+        steps, batch, agents = 5, 2, 4
+        obs_seq = torch.randn(steps, batch, agents, env.observation_dim)
+        act_seq = torch.randint(0, 25, (steps, batch, agents, 2))
+        noise_seq = torch.randn(steps, batch, agents * (agents - 1), 2)
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[2, 0] = True
+        init_state = torch.cat((h * 0.2, init_mem, init_hm), dim=-1)
+        pol.train()
+        pol.zero_grad()
+        so = pol.evaluate_actions_sequence(obs_seq, act_seq, init_state, dones=dones, gumbel_noise=noise_seq)
+        (so.log_prob.sum() + 0.5 * so.message.pow(2).sum()).backward()
+        g_seq = pol.comm_mem_gate.weight.grad.detach().clone()
+        pol.zero_grad()
+        hs = init_state
+        pd = torch.zeros(batch, dtype=torch.bool)
+        lps, ms = [], []
+        for t in range(steps):
+            o = pol.evaluate_actions(obs_seq[t], act_seq[t], hs, reset_mask=pd, gumbel_noise=noise_seq[t])
+            lps.append(o.log_prob)
+            ms.append(o.message)
+            hs = o.next_hidden
+            pd = dones[t]
+        (torch.stack(lps).sum() + 0.5 * torch.stack(ms).pow(2).sum()).backward()
+        self.assertTrue(torch.allclose(g_seq, pol.comm_mem_gate.weight.grad, atol=1e-4, rtol=1e-3))
+
+        # Non-zero Euler sum on 3_edges_open for SoftRMSNorm(c=1.0).
+        xs = torch.randn(4, hdim, requires_grad=True)
+        ys = norm(xs)
+        out_grad = torch.randn_like(ys)
+        euler = (out_grad * ys).sum()
+        ys.backward(out_grad)
+        self.assertGreater(float((xs.grad * xs).sum().abs()), 1e-2)
+        self.assertTrue(torch.isfinite(euler))
+
 
 if __name__ == '__main__':
     unittest.main()

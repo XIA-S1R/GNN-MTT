@@ -593,6 +593,12 @@ def main() -> None:
         help='enable receiver-side Pulse-and-Hold cross-step message memory with learnable decay',
     )
     parser.add_argument(
+        '--comm-x-norm-mode',
+        choices=('soft_rms', 'layernorm'),
+        default='soft_rms',
+        help='normalization applied to aggregated/held message before comm_fusion (soft_rms breaks Euler zero-sum cancellation)',
+    )
+    parser.add_argument(
         '--encoder-type',
         choices=('entity', 'mlp'),
         default='entity',
@@ -778,6 +784,7 @@ def main() -> None:
         use_edge_geo=(not args.no_edge_geo),
         fusion_mode=args.fusion_mode,
         use_comm_memory=args.use_comm_memory,
+        comm_x_norm_mode=args.comm_x_norm_mode,
     ).to(device)
     trainer = PPOTrainer(
         policy,

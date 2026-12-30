@@ -405,7 +405,8 @@ v4a（`EntityCentricEncoder`）在 250 轮将碰障率 `step_rate` 从 `0.423` �
   1. **空间维度：边条件相对位姿注意力**（5 维 $e_{ij} = [\Delta x_{ij}, \Delta y_{ij}, d_{ij}, u_{x,ij}, u_{y,ij}]$ 注入 `MaskedSelfAttention` Key/Value，断边 $g_{ij}=0$ 前硬掩码清零，并同步接入 `GraphScheduler`）。
   2. **优化维度：同构单机残差 + `LN` 对齐 ReZero 门控融合**（`NoComm` 与 `Full` 共享 `h_base = LN(h + f_self(LN(h)))`，通信支路 `delta_comm = LN(f_comm([LN_h(h), LN_x(x)]))` 由可学习门控 `alpha` 初始化 `0.1` 与 `has_msg_i` 接入，避免 `||z-h||` 膨胀淹没 `x_i`）。
   - **Step 1 同构双跑结果（`S6`, `64 局, seed=200000`）**：`Full-v6` (`9kwclu4y`) `best@1150 ORIG=1160.9, succ=0.656` / `latest@1200 succ=0.661, ovl=3.7%`（达 `ORACLE_V2 1187.3` 的 **`97.8%`**）vs `NoComm-v6` (`r4iwgq39`) `best@1170 ORIG=955.2, succ=0.560` / `latest@1200 succ=0.552`，同构净增益 **`+9.6 ~ +10.9 pp / +205.7 ~ +216.7 ORIG`**；`Full-v6` 推理断网暴跌 `-18.8 pp / -400.2 ORIG`，高分通过验收。
-- **已于 2026-12-29 Step 2 落地（移入 [Newthoughts.md](file:///c:/XIA_SIR/研二资料/matev2/Newthoughts.md) §7.16）**：
-  3. **时间维度：接收端解耦门控脉冲记忆（§12.3 方案 A，Pulse-and-Hold Memory）**：以 `--use-comm-memory`（默认关闭）与 $O(\log T)$ 并行线性扫描接入，配合 Option C 无预算三连发队列（`hard-ours-v6-r1` → `hard-full-v6-mem-r1` → `hard-ours-v6-mem-r1`）检验稀疏图与脉冲记忆是否反超 `Full-v6`。
+- **已于 2026-12-29 Step 2 落地并完成三连发（移入 [Newthoughts.md](file:///c:/XIA_SIR/研二资料/matev2/Newthoughts.md) §7.16–§7.17）**：
+  3. **时间维度：接收端解耦门控脉冲记忆（§12.3 方案 A，Pulse-and-Hold Memory）**：`Full-v6-mem latest@1200`（`ofyoffo2`）刷新 `S6` 最高纪录 **`ORIG=1185.2`（`ORACLE_V2 1187.3` 的 `99.82%`）**、**`succ=0.674`**、`cost=2.70`、`hits=0.14`、`2.2%` 随机脉冲仍胜 `zero` `+7.8 pp`。针对动态图暴露的两大梯度根因（`Ours-v6-mem` $O(g^2)$ 死锁塌缩 + `Ours-v6` `comm_x_norm` 欧拉齐次零和抵消），已于 2026-12-30 落地 **`v6.1` 修复**（`u_decay = has_msg.detach() * write_gate`, `write_gate * message` + `SoftRMSNorm(c=1.0)`）并启动 Option 1 双连发验真。
+- **下一步大编队扩展里程碑**：在 `v6.1` `S6` 闭环完成后，落地 **`S8`（`8v16, R=360, s=180`）**（7 邻居 > 4 头，56 条有向边）验证稀疏动态图对 `Full-Graph` 的去噪反超。
 - **仅作通用储备（`S6` 暂无需启用）**：
-  4. **零人工语义辅助后手：CTDE 价值对齐辅助头**：因纯 RL 在 `S6 Full-v6` 上已达 `0.661`（`97.8%` Oracle `ORIG`），未触发“表征–策略死锁”；保留为其他强局部观测任务（如 `S8 8v16`）的通用储备。
+  4. **零人工语义辅助后手：CTDE 价值对齐辅助头**：因纯 RL 在 `S6 Full-v6-mem` 上已达 `0.674`（`99.82%` Oracle `ORIG`），未触发“表征–策略死锁”；保留为其他强局部观测任务（如 `S8 8v16`）的通用储备。

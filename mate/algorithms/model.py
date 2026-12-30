@@ -13,11 +13,32 @@ from mate import constants as consts
 __all__ = [
     'CommunicationPolicy',
     'EntityCentricEncoder',
+    'SoftRMSNorm',
     'PolicyOutput',
     'CentralizedCritic',
     'CriticOutput',
     'CriticHidden',
 ]
+
+
+class SoftRMSNorm(nn.Module):
+    """Parameter-free soft RMS normalization ``x / sqrt(mean(x^2) + c^2)``.
+
+    Breaks LayerNorm's zero-order homogeneity (eliminating Euler zero-sum gradient cancellation
+    across open edges), keeps slope ``1/c`` smooth at ``x = 0`` (no ``1/sqrt(eps)`` gradient
+    explosion), bounds large activations to unit RMS, and preserves amplitude cues for decaying
+    held communication memories.
+    """
+
+    def __init__(self, c: float = 1.0):
+        super().__init__()
+        c_val = float(c)
+        if c_val <= 0.0:
+            raise ValueError(f'SoftRMSNorm scale c must be positive; got {c!r}.')
+        self.c = c_val
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x / torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.c * self.c)
 
 
 def _parallel_linear_scan(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -787,12 +808,17 @@ class CommunicationPolicy(nn.Module):
         use_edge_geo: bool = True,
         fusion_mode: str = 'rezero',
         use_comm_memory: bool = False,
+        comm_x_norm_mode: str = 'soft_rms',
     ):
         super().__init__()
         if observation_dim <= 0 or hidden_dim <= 0 or gat_dim <= 0 or action_dim <= 0:
             raise ValueError('Model dimensions must be positive.')
         if fusion_mode not in ('rezero', 'legacy'):
             raise ValueError(f"fusion_mode must be 'rezero' or 'legacy'; got {fusion_mode!r}.")
+        if comm_x_norm_mode not in ('soft_rms', 'layernorm'):
+            raise ValueError(
+                f"comm_x_norm_mode must be 'soft_rms' or 'layernorm'; got {comm_x_norm_mode!r}."
+            )
         self.observation_dim = int(observation_dim)
         self.hidden_dim = int(hidden_dim)
         self.action_dim = int(action_dim)
@@ -800,6 +826,7 @@ class CommunicationPolicy(nn.Module):
         self.use_edge_geo = bool(use_edge_geo)
         self.fusion_mode = fusion_mode
         self.use_comm_memory = bool(use_comm_memory)
+        self.comm_x_norm_mode = comm_x_norm_mode
         self.state_dim = (2 * self.hidden_dim + 1) if self.use_comm_memory else self.hidden_dim
         if self.factorized_actions:
             levels = int(round(math.sqrt(self.action_dim)))
@@ -853,7 +880,11 @@ class CommunicationPolicy(nn.Module):
             )
             self.self_base_norm = nn.LayerNorm(hidden_dim)
             self.comm_h_norm = nn.LayerNorm(hidden_dim)
-            self.comm_x_norm = nn.LayerNorm(hidden_dim)
+            self.comm_x_norm = (
+                SoftRMSNorm(c=1.0)
+                if self.comm_x_norm_mode == 'soft_rms'
+                else nn.LayerNorm(hidden_dim)
+            )
             self.comm_fusion = nn.Sequential(
                 nn.Linear(feature_dim, hidden_dim),
                 nn.ReLU(),
@@ -1018,9 +1049,12 @@ class CommunicationPolicy(nn.Module):
             write_gate = torch.sigmoid(
                 self.comm_mem_gate(torch.cat((next_h, message), dim=-1))
             )
-            u = has_msg * write_gate
+            # Detach has_msg on the decay factor and drop the redundant has_msg on the write
+            # term (message is already exact 0 when g == 0) to eliminate the O(g^2) gradient
+            # dead-lock while keeping forward semantics and zero-graph isolation identical.
+            u_decay = has_msg.detach() * write_gate
             gamma = torch.sigmoid(self.comm_mem_decay).to(next_h.dtype).view(1, 1, self.hidden_dim)
-            next_mem = (1.0 - u) * gamma * init_mem + u * message
+            next_mem = (1.0 - u_decay) * gamma * init_mem + write_gate * message
             next_has_mem = (1.0 - has_msg) * init_has_mem + has_msg
             effective_msg = next_mem
             has_msg_override = next_has_mem
@@ -1355,12 +1389,12 @@ class CommunicationPolicy(nn.Module):
             write_gate = torch.sigmoid(
                 self.comm_mem_gate(torch.cat((hidden_seq, msg_seq), dim=-1))
             )
-            u_seq = has_msg_seq * write_gate
+            u_decay_seq = has_msg_seq.detach() * write_gate
             gamma = torch.sigmoid(self.comm_mem_decay).to(hidden_seq.dtype).view(
                 1, 1, 1, self.hidden_dim
             )
-            a_mem = (1.0 - u_seq) * gamma
-            b_mem = u_seq * msg_seq
+            a_mem = (1.0 - u_decay_seq) * gamma
+            b_mem = write_gate * msg_seq
             a_hm = 1.0 - has_msg_seq
             b_hm = has_msg_seq
             if step_resets is not None and steps > 1:
