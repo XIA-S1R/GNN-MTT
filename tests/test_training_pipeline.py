@@ -2053,6 +2053,223 @@ class SplitHeadTests(unittest.TestCase):
         self.assertGreater(w0_after, 0.99 * w0_init)
         self.assertGreater(w2_after, 0.99 * w2_init)
 
+    def test_v62_attn_mass_decay_and_scheduler_open_bias(self) -> None:
+        from mate.algorithms.model import MaskedSelfAttention
+
+        torch.manual_seed(127)
+        config = load_config('MATE-4v8-9-mobile-hard.yaml', max_episode_steps=16)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=73, hide_obs_progress=True)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        batch, agents, hdim = 2, env.num_cameras, 16
+
+        # (a) MaskedSelfAttention return_attn_mass on zero, full, single-edge, and mean agg.
+        attn = MaskedSelfAttention(hdim, num_heads=4, aggregation='attention', edge_dim=5)
+        h = torch.randn(batch, agents, hdim)
+        geo = torch.randn(batch, agents, agents, 5)
+        eye = torch.eye(agents, dtype=torch.bool).unsqueeze(0).expand(batch, -1, -1)
+        g_zero = torch.zeros(batch, agents, agents)
+        g_full = (~eye).to(h.dtype)
+        g_one = torch.zeros(batch, agents, agents)
+        g_one[:, 0, 1] = 1.0
+        g_one[:, 1, 2] = 1.0
+
+        out_plain = attn(h, g_one, edge_geo=geo)
+        out_one, mass_one = attn(h, g_one, edge_geo=geo, return_attn_mass=True)
+        self.assertTrue(torch.allclose(out_plain, out_one, atol=1e-6))
+        self.assertEqual(tuple(mass_one.shape), (batch, agents, 1))
+        self.assertGreater(float(mass_one[:, 0, 0].min()), 0.0)
+        self.assertLess(float(mass_one[:, 0, 0].max()), 1.0)
+        self.assertEqual(float(mass_one[:, 2:, 0].abs().max()), 0.0)
+
+        _, mass_zero = attn(h, g_zero, edge_geo=geo, return_attn_mass=True)
+        _, mass_full = attn(h, g_full, edge_geo=geo, return_attn_mass=True)
+        self.assertEqual(float(mass_zero.abs().max()), 0.0)
+        self.assertTrue(torch.allclose(mass_full, torch.ones_like(mass_full), atol=1e-6))
+
+        # Exact manual 4-head average check for g_one.
+        with torch.no_grad():
+            q = attn.query(h).view(batch, agents, 4, hdim // 4).transpose(1, 2)
+            k = attn.key(h).view(batch, agents, 4, hdim // 4).transpose(1, 2)
+            scores = torch.matmul(q, k.transpose(-1, -2))
+            mg = geo * g_one.unsqueeze(-1)
+            ek = attn.edge_key(mg).view(batch, agents, agents, 4, hdim // 4).permute(0, 3, 1, 2, 4)
+            scores = (scores + (q.unsqueeze(3) * ek).sum(dim=-1)) / ((hdim // 4) ** 0.5)
+            scores = scores.masked_fill(eye.unsqueeze(1), float('-inf'))
+            ref_mass = (torch.softmax(scores, dim=-1) * g_one.unsqueeze(1)).sum(dim=-1).mean(dim=1).unsqueeze(-1)
+        self.assertTrue(torch.allclose(mass_one, ref_mass, atol=1e-6))
+
+        # Mean aggregation returns exact k / (N - 1).
+        mean_agg = MaskedSelfAttention(hdim, num_heads=4, aggregation='mean', edge_dim=0)
+        g_k = torch.zeros(batch, agents, agents)
+        g_k[:, 0, 1] = 1.0
+        g_k[:, 1, 0] = 1.0
+        g_k[:, 1, 2] = 1.0
+        _, mass_mean = mean_agg(h, g_k, return_attn_mass=True)
+        expected_mean = torch.zeros(batch, agents, 1)
+        expected_mean[:, 0, 0] = 1.0 / (agents - 1)
+        expected_mean[:, 1, 0] = 2.0 / (agents - 1)
+        self.assertTrue(torch.allclose(mass_mean, expected_mean, atol=1e-6))
+
+        # (b) Partial 1-edge memory decay matches (1 - attn_mass * wg) * gamma * init_mem,
+        # and full-graph forward/backward matches has_msg.detach() * wg.
+        pol = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=hdim,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+            comm_x_norm_mode='soft_rms',
+            scheduler_init_open_bias=0.8,
+        )
+        pol.eval()
+        obs = env.reset()
+        init_mem = torch.randn(batch, agents, hdim) * 0.5
+        init_hm = torch.ones(batch, agents, 1)
+        with torch.no_grad():
+            enc = pol.observation_encoder(obs)
+            _, nh = pol.gru(enc.reshape(1, batch * agents, hdim), torch.zeros(1, batch * agents, hdim))
+            nh = nh.view(batch, agents, hdim)
+            pos = pol._extract_agent_positions(obs)
+            egeo = pol._compute_edge_geometry(pos, batch, agents, nh.device, nh.dtype)
+            m_one, am_one = pol.message_aggregator(nh, g_one, edge_geo=egeo, return_attn_mass=True)
+            wg = torch.sigmoid(pol.comm_mem_gate(torch.cat((nh, m_one), dim=-1)))
+            gamma = torch.sigmoid(pol.comm_mem_decay).view(1, 1, hdim)
+            expected_mem = (1.0 - am_one * wg) * gamma * init_mem + wg * m_one
+            # Agent 0 keeps strictly more init_mem than full-decay has_msg=1.0.
+            full_decay_mem = (1.0 - wg) * gamma * init_mem + wg * m_one
+            self.assertGreater(
+                float((expected_mem[:, 0] - wg[:, 0] * m_one[:, 0]).norm()),
+                float((full_decay_mem[:, 0] - wg[:, 0] * m_one[:, 0]).norm()),
+            )
+            # On full graph, attn_mass == 1.0 -> exact match with has_msg=1.0.
+            m_full, am_full = pol.message_aggregator(nh, g_full, edge_geo=egeo, return_attn_mass=True)
+            self.assertTrue(torch.allclose(am_full, torch.ones_like(am_full), atol=1e-6))
+
+        # Full-graph backward parity: evaluate_actions_sequence vs legacy has_msg.detach() * wg.
+        steps = 4
+        obs_seq = torch.randn(steps, batch, agents, env.observation_dim)
+        act_seq = torch.randint(0, 25, (steps, batch, agents, 2))
+        noise_seq = torch.randn(steps, batch, agents * (agents - 1), 2)
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[2, 0] = True
+        init_state = torch.cat((nh * 0.2, init_mem, init_hm), dim=-1)
+        pol.train()
+        pol.scheduler.freeze_full_graph = True
+        pol.zero_grad()
+        so_full = pol.evaluate_actions_sequence(obs_seq, act_seq, init_state, dones=dones, gumbel_noise=noise_seq)
+        so_full.log_prob.sum().backward()
+        ref_gate_grad = pol.comm_mem_gate.weight.grad.detach().clone()
+        ref_decay_grad = pol.comm_mem_decay.grad.detach().clone()
+        # Compare against manual step-by-step using has_msg.detach() * wg on full graph.
+        pol.zero_grad()
+        gamma_grad = torch.sigmoid(pol.comm_mem_decay).view(1, 1, hdim)
+        hs_h, hs_m, hs_hm = pol._unpack_state(init_state)
+        lps = []
+        for t in range(steps):
+            if t > 0 and dones[t - 1].any():
+                keep = (~dones[t - 1]).to(hs_h.dtype).view(batch, 1, 1)
+                hs_h, hs_m, hs_hm = hs_h * keep, hs_m * keep, hs_hm * keep
+            enc_t = pol.observation_encoder(obs_seq[t])
+            _, nh_t = pol.gru(enc_t.reshape(1, batch * agents, hdim), hs_h.reshape(1, batch * agents, hdim).contiguous())
+            nh_t = nh_t.view(batch, agents, hdim)
+            pos_t = pol._extract_agent_positions(obs_seq[t])
+            geo_t = pol._compute_edge_geometry(pos_t, batch, agents, nh_t.device, nh_t.dtype)
+            m_t = pol.message_aggregator(nh_t, g_full, edge_geo=geo_t)
+            has_t = g_full.sum(dim=-1, keepdim=True).clamp(0.0, 1.0)
+            wg_t = torch.sigmoid(pol.comm_mem_gate(torch.cat((nh_t, m_t), dim=-1)))
+            nm_t = (1.0 - has_t.detach() * wg_t) * gamma_grad * hs_m + wg_t * m_t
+            nhm_t = (1.0 - has_t) * hs_hm + has_t
+            z_t = pol._fuse_decision_features(nh_t, nm_t, graph=g_full, has_msg_override=nhm_t)
+            logits_t = torch.stack((pol.policy_head(z_t), pol.movement_head(z_t)), dim=-2)
+            _, lp_t, *_ = pol._decode_distributions(logits_t, g_full, actions=act_seq[t], factorized_levels=pol.action_levels)
+            lps.append(lp_t)
+            hs_h, hs_m, hs_hm = nh_t, nm_t, nhm_t
+        torch.stack(lps).sum().backward()
+        self.assertTrue(torch.allclose(so_full.log_prob, torch.stack(lps), atol=1e-5, rtol=1e-4))
+        self.assertTrue(torch.allclose(ref_gate_grad, pol.comm_mem_gate.weight.grad, atol=1e-5, rtol=1e-4))
+        self.assertTrue(torch.allclose(ref_decay_grad, pol.comm_mem_decay.grad, atol=1e-5, rtol=1e-4))
+
+        # (c) Step-by-step vs evaluate_actions_sequence parity with learned partial graphs & mid-rollout dones.
+        pol.scheduler.freeze_full_graph = False
+        pol.scheduler.force_zero_graph = False
+        pol.zero_grad()
+        so = pol.evaluate_actions_sequence(obs_seq, act_seq, init_state, dones=dones, gumbel_noise=noise_seq)
+        (so.log_prob.sum() + 0.5 * so.message.pow(2).sum()).backward()
+        g_seq_gate = pol.comm_mem_gate.weight.grad.detach().clone()
+        g_seq_sched = pol.scheduler.edge_mlp[0].weight.grad.detach().clone()
+        pol.zero_grad()
+        hs = init_state
+        pd = torch.zeros(batch, dtype=torch.bool)
+        lps_p, ms_p = [], []
+        for t in range(steps):
+            o = pol.evaluate_actions(obs_seq[t], act_seq[t], hs, reset_mask=pd, gumbel_noise=noise_seq[t])
+            lps_p.append(o.log_prob)
+            ms_p.append(o.message)
+            hs = o.next_hidden
+            pd = dones[t]
+        (torch.stack(lps_p).sum() + 0.5 * torch.stack(ms_p).pow(2).sum()).backward()
+        self.assertTrue(torch.allclose(so.log_prob, torch.stack(lps_p), atol=1e-5, rtol=1e-4))
+        self.assertTrue(torch.allclose(so.message, torch.stack(ms_p), atol=1e-5, rtol=1e-4))
+        self.assertTrue(torch.allclose(g_seq_gate, pol.comm_mem_gate.weight.grad, atol=1e-4, rtol=1e-3))
+        self.assertTrue(torch.allclose(g_seq_sched, pol.scheduler.edge_mlp[0].weight.grad, atol=1e-4, rtol=1e-3))
+
+        # (d) GraphScheduler init_open_bias=0.8 yields [0.0, 0.8] bias, p0 ~ 0.69, and stays exact during freeze.
+        sched = GraphScheduler(node_features=16, hidden_features=32, init_open_bias=0.8)
+        expected_bias = torch.tensor([0.0, 0.8])
+        self.assertTrue(torch.allclose(sched.edge_mlp[-1].bias, expected_bias, atol=1e-6))
+        with torch.no_grad():
+            _, _, p_mean = sched(torch.randn(8, agents, 16), deterministic=False)
+        p0 = float(p_mean.mean())
+        self.assertGreater(p0, 0.60)
+        self.assertLess(p0, 0.78)
+
+        pol_bias = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=hdim,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+            comm_x_norm_mode='soft_rms',
+            scheduler_init_open_bias=0.8,
+        )
+        pol_bias.scheduler.freeze_full_graph = True
+        trainer = PPOTrainer(
+            pol_bias,
+            env,
+            learning_rate=7e-4,
+            scheduler_lr=2e-4,
+            scheduler_weight_decay=1e-4,
+            ppo_epochs=1,
+            num_minibatches=1,
+        )
+        trainer.train_iteration(4)
+        self.assertTrue(
+            torch.allclose(pol_bias.scheduler.edge_mlp[-1].bias, expected_bias, atol=1e-6)
+        )
+
+        # (e) force_zero_graph keeps exact zero memory/message and zero gradient leakage.
+        pol.train()
+        pol.zero_grad()
+        pol.scheduler.freeze_full_graph = False
+        pol.scheduler.force_zero_graph = True
+        oz = pol.evaluate_actions_sequence(
+            obs_seq[:3], act_seq[:3], pol.initial_hidden(batch, agents), dones=dones[:3], gumbel_noise=noise_seq[:3]
+        )
+        self.assertEqual(float(oz.message.abs().max()), 0.0)
+        _, mem_z, hm_z = pol._unpack_state(oz.next_hidden)
+        self.assertEqual(float(mem_z.abs().max()), 0.0)
+        self.assertEqual(float(hm_z.abs().max()), 0.0)
+        oz.log_prob.sum().backward()
+        self.assertTrue(pol.comm_alpha.grad is None or float(pol.comm_alpha.grad.abs().max()) == 0.0)
+        self.assertTrue(pol.comm_mem_decay.grad is None or float(pol.comm_mem_decay.grad.abs().max()) == 0.0)
+        self.assertTrue(pol.comm_mem_gate.weight.grad is None or float(pol.comm_mem_gate.weight.grad.abs().max()) == 0.0)
+
 
 if __name__ == '__main__':
     unittest.main()

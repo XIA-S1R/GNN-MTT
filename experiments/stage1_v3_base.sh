@@ -302,6 +302,7 @@ FIXED_GRAPH_DENSITY="${FIXED_GRAPH_DENSITY:-}"
 COMM_BUDGET="${COMM_BUDGET:-}"
 COMM_WARMUP_ITERS="${COMM_WARMUP_ITERS:-}"
 USE_COMM_MEMORY="${USE_COMM_MEMORY:-0}"
+SCHEDULER_INIT_OPEN_BIAS="${SCHEDULER_INIT_OPEN_BIAS:-}"
 extra_graph_args=()
 if [[ -n "$FIXED_GRAPH_DENSITY" ]]; then
   extra_graph_args+=(--fixed-graph-density "$FIXED_GRAPH_DENSITY")
@@ -314,6 +315,9 @@ if [[ -n "$COMM_WARMUP_ITERS" ]]; then
 fi
 if [[ "$USE_COMM_MEMORY" == "1" || "$USE_COMM_MEMORY" == "true" ]]; then
   extra_graph_args+=(--use-comm-memory)
+fi
+if [[ -n "$SCHEDULER_INIT_OPEN_BIAS" ]]; then
+  extra_graph_args+=(--scheduler-init-open-bias "$SCHEDULER_INIT_OPEN_BIAS")
 fi
 
 CONFIG="${CONFIG:-MATE-4v8-9-mobile.yaml}"

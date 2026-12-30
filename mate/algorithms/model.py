@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -177,12 +177,14 @@ class GraphScheduler(nn.Module):
         hidden_features: int = 256,
         temperature: float = 1.0,
         edge_dim: int = 0,
+        init_open_bias: Optional[float] = None,
     ):
         super().__init__()
         if edge_dim < 0:
             raise ValueError('edge_dim must be non-negative.')
         self.edge_dim = int(edge_dim)
         self.temperature = float(temperature)
+        self.init_open_bias = None if init_open_bias is None else float(init_open_bias)
         self.edge_mlp = nn.Sequential(
             nn.Linear(2 * node_features + self.edge_dim, hidden_features),
             nn.ReLU(),
@@ -190,6 +192,15 @@ class GraphScheduler(nn.Module):
             nn.ReLU(),
             nn.Linear(hidden_features // 2, 2),
         )
+        if self.init_open_bias is not None:
+            with torch.no_grad():
+                self.edge_mlp[-1].bias.copy_(
+                    torch.tensor(
+                        [0.0, self.init_open_bias],
+                        device=self.edge_mlp[-1].bias.device,
+                        dtype=self.edge_mlp[-1].bias.dtype,
+                    )
+                )
         # Freeze / zero switches:
         # - ``freeze_full_graph`` short-circuits to the full off-diagonal graph and never
         #   executes ``edge_mlp`` (leaves ``.grad is None`` during warmup or Full-Comm baseline).
@@ -463,10 +474,15 @@ class MaskedSelfAttention(nn.Module):
         hidden: torch.Tensor,
         graph: torch.Tensor,
         edge_geo: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        *,
+        return_attn_mass: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         batch, agents, _ = hidden.shape
         if agents <= 1:
-            return torch.zeros_like(hidden)
+            out = torch.zeros_like(hidden)
+            if return_attn_mass:
+                return out, hidden.new_zeros(batch, agents, 1)
+            return out
         eye_key = (agents, hidden.device)
         eye = self._eye_cache.get(eye_key)
         if eye is None:
@@ -516,7 +532,11 @@ class MaskedSelfAttention(nn.Module):
             )
             agg = agg + (attention.unsqueeze(-1) * edge_v).sum(dim=3)
         aggregated = agg.transpose(1, 2).reshape(batch, agents, self.hidden_features)
-        return self.out_proj(aggregated)
+        out = self.out_proj(aggregated)
+        if return_attn_mass:
+            attn_mass = attention.sum(dim=-1).mean(dim=1).unsqueeze(-1).clamp(0.0, 1.0)
+            return out, attn_mass
+        return out
 
 
 class _EntityCrossAttention(nn.Module):
@@ -809,6 +829,7 @@ class CommunicationPolicy(nn.Module):
         fusion_mode: str = 'rezero',
         use_comm_memory: bool = False,
         comm_x_norm_mode: str = 'soft_rms',
+        scheduler_init_open_bias: Optional[float] = None,
     ):
         super().__init__()
         if observation_dim <= 0 or hidden_dim <= 0 or gat_dim <= 0 or action_dim <= 0:
@@ -827,6 +848,9 @@ class CommunicationPolicy(nn.Module):
         self.fusion_mode = fusion_mode
         self.use_comm_memory = bool(use_comm_memory)
         self.comm_x_norm_mode = comm_x_norm_mode
+        self.scheduler_init_open_bias = (
+            None if scheduler_init_open_bias is None else float(scheduler_init_open_bias)
+        )
         self.state_dim = (2 * self.hidden_dim + 1) if self.use_comm_memory else self.hidden_dim
         if self.factorized_actions:
             levels = int(round(math.sqrt(self.action_dim)))
@@ -862,7 +886,12 @@ class CommunicationPolicy(nn.Module):
         self.gru = nn.GRU(hidden_dim, hidden_dim)
         self.gat = FullGraphAttention(hidden_dim, gat_dim)
         edge_dim = EDGE_GEO_DIM if self.use_edge_geo else 0
-        self.scheduler = GraphScheduler(gat_dim, temperature=gumbel_temperature, edge_dim=edge_dim)
+        self.scheduler = GraphScheduler(
+            gat_dim,
+            temperature=gumbel_temperature,
+            edge_dim=edge_dim,
+            init_open_bias=self.scheduler_init_open_bias,
+        )
         self.message_aggregator = MaskedSelfAttention(
             hidden_dim, key_dim, num_heads=message_heads, aggregation=comm_agg, edge_dim=edge_dim
         )
@@ -1043,16 +1072,18 @@ class CommunicationPolicy(nn.Module):
             agent_positions=agent_positions,
             edge_geo=edge_geo,
         )
-        message = self.message_aggregator(next_h, graph, edge_geo=edge_geo)
         if self.use_comm_memory:
+            message, attn_mass = self.message_aggregator(
+                next_h, graph, edge_geo=edge_geo, return_attn_mass=True
+            )
             has_msg = graph.sum(dim=-1, keepdim=True).clamp(0.0, 1.0).to(next_h.dtype)
             write_gate = torch.sigmoid(
                 self.comm_mem_gate(torch.cat((next_h, message), dim=-1))
             )
-            # Detach has_msg on the decay factor and drop the redundant has_msg on the write
-            # term (message is already exact 0 when g == 0) to eliminate the O(g^2) gradient
-            # dead-lock while keeping forward semantics and zero-graph isolation identical.
-            u_decay = has_msg.detach() * write_gate
+            # Scale memory decay by the 4-head average received attention mass (detached) so
+            # opening a low-weight secondary edge gently refreshes memory instead of wiping
+            # ~55% of init_mem, while keeping 0 edges -> 0 decay and full graph -> exact 1.0.
+            u_decay = attn_mass.detach().to(next_h.dtype) * write_gate
             gamma = torch.sigmoid(self.comm_mem_decay).to(next_h.dtype).view(1, 1, self.hidden_dim)
             next_mem = (1.0 - u_decay) * gamma * init_mem + write_gate * message
             next_has_mem = (1.0 - has_msg) * init_has_mem + has_msg
@@ -1060,6 +1091,7 @@ class CommunicationPolicy(nn.Module):
             has_msg_override = next_has_mem
             next_state = torch.cat((next_h, next_mem, next_has_mem), dim=-1)
         else:
+            message = self.message_aggregator(next_h, graph, edge_geo=edge_geo)
             effective_msg = message
             has_msg_override = None
             next_state = next_h
@@ -1381,15 +1413,18 @@ class CommunicationPolicy(nn.Module):
             agent_positions=flat_pos,
             edge_geo=edge_geo,
         )
-        message = self.message_aggregator(flat_hidden, graph, edge_geo=edge_geo)
         if self.use_comm_memory:
+            message, attn_mass = self.message_aggregator(
+                flat_hidden, graph, edge_geo=edge_geo, return_attn_mass=True
+            )
             graph_seq = graph.view(steps, batch, agents, agents)
             msg_seq = message.view(steps, batch, agents, self.hidden_dim)
+            attn_mass_seq = attn_mass.view(steps, batch, agents, 1).to(hidden_seq.dtype)
             has_msg_seq = graph_seq.sum(dim=-1, keepdim=True).clamp(0.0, 1.0).to(hidden_seq.dtype)
             write_gate = torch.sigmoid(
                 self.comm_mem_gate(torch.cat((hidden_seq, msg_seq), dim=-1))
             )
-            u_decay_seq = has_msg_seq.detach() * write_gate
+            u_decay_seq = attn_mass_seq.detach() * write_gate
             gamma = torch.sigmoid(self.comm_mem_decay).to(hidden_seq.dtype).view(
                 1, 1, 1, self.hidden_dim
             )
@@ -1415,6 +1450,7 @@ class CommunicationPolicy(nn.Module):
             has_msg_override = has_mem_seq.reshape(flat_batch, agents, 1)
             next_state_seq = torch.cat((hidden_seq, mem_seq, has_mem_seq), dim=-1)
         else:
+            message = self.message_aggregator(flat_hidden, graph, edge_geo=edge_geo)
             effective_msg = message
             has_msg_override = None
             next_state_seq = hidden_seq

@@ -327,7 +327,13 @@ def main() -> None:
         '--scheduler-weight-decay',
         type=float,
         default=1e-4,
-        help='Adam weight decay applied to policy.scheduler to prevent logit drift into saturation',
+        help='AdamW decoupled weight decay applied to policy.scheduler to prevent logit drift into saturation',
+    )
+    parser.add_argument(
+        '--scheduler-init-open-bias',
+        type=float,
+        default=None,
+        help='optional initial [0.0, b] bias on GraphScheduler.edge_mlp[-1] (e.g. 0.8 -> p0 ~ 0.69 on unfreeze)',
     )
     parser.add_argument(
         '--num-minibatches',
@@ -686,6 +692,8 @@ def main() -> None:
         parser.error('scheduler-lr must be nonnegative.')
     if args.scheduler_weight_decay < 0:
         parser.error('scheduler-weight-decay must be nonnegative.')
+    if args.scheduler_init_open_bias is not None and not math.isfinite(args.scheduler_init_open_bias):
+        parser.error('scheduler-init-open-bias must be finite when set.')
     if args.num_minibatches <= 0:
         parser.error('num-minibatches must be positive.')
     if args.lr_end is not None and args.lr_end < 0:
@@ -785,6 +793,7 @@ def main() -> None:
         fusion_mode=args.fusion_mode,
         use_comm_memory=args.use_comm_memory,
         comm_x_norm_mode=args.comm_x_norm_mode,
+        scheduler_init_open_bias=args.scheduler_init_open_bias,
     ).to(device)
     trainer = PPOTrainer(
         policy,
