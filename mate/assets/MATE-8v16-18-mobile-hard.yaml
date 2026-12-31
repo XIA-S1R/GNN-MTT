@@ -1,0 +1,91 @@
+# Iso-density 8v16 hard partial-observability variant (S8) scaling S6 (4v8, 2000x2000):
+# Arena scales by sqrt(8/4) to [-1400, 1400]^2 (2800x2800, warehouses at (+-1325, +-1325)),
+# keeping single-UAV hardware physics identical (R=450, min_viewing_angle=45 deg,
+# safety_sense_range=180, radius=40, Psi_m=40, target step_size=20).
+# Total 45 deg FOV covers ~8.1% of arena (matching S6's 8.0%), per-UAV cell ~990 px,
+# diagonal ~3960 px (>198 steps > 40-step tracking window) so distant teammates are
+# physically irrelevant noise.
+name: MultiAgentTracking(8v16, 18, Mobile-Hard-IsoDensity)
+terrain_size: 1400.0
+max_episode_steps: 600
+checking_step: 40
+num_cargoes_per_target: 50
+high_capacity_target_split: 0
+abnormal_probability: 1.0
+targets_start_with_cargoes: false
+bounty_factor: 1.0
+shuffle_entities: false
+reward_type: dense
+
+camera:
+  location_random_range:
+    - [ -450,  450, -450,  450 ]
+    - [ -450,  450, -450,  450 ]
+    - [ -450,  450, -450,  450 ]
+    - [ -450,  450, -450,  450 ]
+    - [ -450,  450, -450,  450 ]
+    - [ -450,  450, -450,  450 ]
+    - [ -450,  450, -450,  450 ]
+    - [ -450,  450, -450,  450 ]
+
+  min_viewing_angle: 45.0
+  max_sight_range: 450.0
+  safety_sense_range: 180.0
+  rotation_step: 20.0
+  zooming_step: 2.5
+  radius: 40.0
+
+target:
+  location_random_range:
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+    - [ -1100,  1100, -1100,  1100 ]
+
+  step_size: 20.0
+  sight_range: 500.0
+
+obstacle:
+  location_random_range:
+    # 4 inner quadrants
+    - [  250,  750,  250,  750 ]
+    - [  250,  750, -750, -250 ]
+    - [ -750, -250, -750, -250 ]
+    - [ -750, -250,  250,  750 ]
+
+    # 4 outer quadrants
+    - [  750, 1180,  750, 1180 ]
+    - [  750, 1180, -1180, -750 ]
+    - [ -1180, -750, -1180, -750 ]
+    - [ -1180, -750,  750, 1180 ]
+
+    # 4 outer wall corridors
+    - [  1220,  1220, -600,  600 ]
+    - [ -600,   600,  1220, 1220 ]
+    - [ -1220, -1220, -600,  600 ]
+    - [ -600,   600, -1220, -1220 ]
+
+    # 4 mid-axis corridors
+    - [  450,  950, -250,  250 ]
+    - [ -950, -450, -250,  250 ]
+    - [ -250,  250,  450,  950 ]
+    - [ -250,  250, -950, -450 ]
+
+    # 2 central obstacles
+    - [ -350,  350, -350,  350 ]
+    - [ -350,  350, -350,  350 ]
+
+  radius_random_range: [ 25.0, 100.0 ]
+  transmittance: 0.0

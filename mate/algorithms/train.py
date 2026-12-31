@@ -800,6 +800,7 @@ def main() -> None:
         use_comm_memory=args.use_comm_memory,
         comm_x_norm_mode=args.comm_x_norm_mode,
         scheduler_init_open_bias=args.scheduler_init_open_bias,
+        terrain_size=env.env.terrain_size,
     ).to(device)
     trainer = PPOTrainer(
         policy,

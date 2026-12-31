@@ -56,6 +56,7 @@ class TorchMultiCamera:
             self.env.num_obstacles,
             device=self.device,
             dtype=self.dtype,
+            terrain_size=self.env.terrain_size,
         )
         self.auxiliary_rewards = AuxiliaryCameraRewards(
             DEFAULT_COEFFICIENTS if coefficients is None else coefficients, reduction=reduction
@@ -69,6 +70,7 @@ class TorchMultiCamera:
             self.env.num_obstacles,
             device=self.device,
             dtype=self.dtype,
+            terrain_size=self.env.terrain_size,
         )
         self.state_dim = self.env.state_dim
 

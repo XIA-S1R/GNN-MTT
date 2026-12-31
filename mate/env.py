@@ -193,6 +193,8 @@ class TorchMultiAgentTracking:
         self.num_targets = cfg.num_targets
         self.num_obstacles = cfg.num_obstacles
         self.num_warehouses = consts.NUM_WAREHOUSES
+        self.terrain_size = float(cfg.terrain_size)
+        self.terrain_width = float(cfg.terrain_width)
         self.max_episode_steps = cfg.max_episode_steps
         self.checking_step_threshold = cfg.checking_step
         self.abnormal_probability = cfg.abnormal_probability
@@ -226,7 +228,7 @@ class TorchMultiAgentTracking:
         def zeros(*shape, dt=self.dtype):
             return torch.zeros(*shape, device=self.device, dtype=dt)
 
-        self.warehouses = consts.warehouses(self.device, self.dtype)
+        self.warehouses = consts.warehouses(self.device, self.dtype, terrain_size=self.terrain_size)
 
 
         self.camera_location = zeros(batch, num_c, 2)
@@ -681,7 +683,7 @@ class TorchMultiAgentTracking:
             self.target_location, steps, self.obstacle_location, self.obstacle_radius
         )
         target_candidate = (self.target_location + steps).clamp(
-            -consts.TERRAIN_SIZE, consts.TERRAIN_SIZE
+            -self.terrain_size, self.terrain_size
         )
         # UAVs fly above ground targets, so only static obstacles obstruct target motion.
         self.target_location = target_candidate
@@ -747,7 +749,7 @@ class TorchMultiAgentTracking:
         """
 
         batch, cameras, _ = desired_steps.shape
-        boundary = consts.TERRAIN_SIZE - self.config.camera_radius
+        boundary = self.terrain_size - self.config.camera_radius
         tolerance = 1e-6
         infinity = (
             self._batch_inf
@@ -938,7 +940,7 @@ class TorchMultiAgentTracking:
         # handler uses. Parked on the wall (gap = 0) or sliding tangentially along it forces
         # zero overflow, so without this term hugging the boundary is literally free.
         if self.boundary_clearance_weight > 0.0 and self.boundary_safe_margin > 0.0:
-            boundary = consts.TERRAIN_SIZE - float(self.config.camera_radius)
+            boundary = self.terrain_size - float(self.config.camera_radius)
             boundary_gap = (boundary - self.camera_location.abs()).amin(dim=-1).clamp_min(0.0)
             boundary_profile = (1.0 - boundary_gap / self.boundary_safe_margin).clamp_min(0.0)
             boundary_clearance_cost = self.boundary_clearance_weight * boundary_profile.pow(2)

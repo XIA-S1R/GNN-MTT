@@ -122,6 +122,7 @@ def collect(checkpoint_path: Path, episodes: int, num_envs: int, seed: int, devi
         fusion_mode=fusion_mode,
         use_comm_memory=use_comm_memory,
         comm_x_norm_mode=comm_x_norm_mode,
+        terrain_size=env.env.terrain_size,
     ).to(device)
     policy.load_state_dict(policy_state)
     graph_mode = run_args.get("graph_mode", "learned")

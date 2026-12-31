@@ -101,7 +101,8 @@ def place_entities(
     target_permutation: Optional[torch.Tensor] = None,
 ) -> PlacementResult:
 
-    warehouses = consts.warehouses(device, dtype).unsqueeze(0).expand(batch, -1, -1)
+    terrain_size = float(cfg.terrain_size)
+    warehouses = consts.warehouses(device, dtype, terrain_size=terrain_size).unsqueeze(0).expand(batch, -1, -1)
     warehouse_radii = torch.full(
         (batch, consts.NUM_WAREHOUSES), WAREHOUSE_OBSTACLE_RADIUS, device=device, dtype=dtype
     )
@@ -127,7 +128,7 @@ def place_entities(
         high = cam_high[:, slot % cam_high.shape[1], :].unsqueeze(1)
         candidates = _uniform(low, high, (batch, NUM_CANDIDATES, 2), generator)
         candidates = candidates.clamp(
-            min=-consts.TERRAIN_SIZE + margin, max=consts.TERRAIN_SIZE - margin
+            min=-terrain_size + margin, max=terrain_size - margin
         )
         viewing = _uniform(
             torch.tensor(cfg.camera_min_viewing_angle, device=device, dtype=dtype),
@@ -177,8 +178,8 @@ def place_entities(
         )
         candidates = _uniform(low, high, (batch, NUM_CANDIDATES, 2), generator)
         candidates = torch.minimum(
-            torch.maximum(candidates, (-consts.TERRAIN_SIZE + 1.2 * radius).unsqueeze(-1)),
-            (consts.TERRAIN_SIZE - 1.2 * radius).unsqueeze(-1),
+            torch.maximum(candidates, (-terrain_size + 1.2 * radius).unsqueeze(-1)),
+            (terrain_size - 1.2 * radius).unsqueeze(-1),
         )
 
         placed_locations, placed_radii = placed.stacked()
@@ -202,7 +203,7 @@ def place_entities(
         low = tgt_low[:, slot % tgt_low.shape[1], :].unsqueeze(1)
         high = tgt_high[:, slot % tgt_high.shape[1], :].unsqueeze(1)
         candidates = _uniform(low, high, (batch, NUM_CANDIDATES, 2), generator)
-        candidates = candidates.clamp(min=-consts.TERRAIN_SIZE, max=consts.TERRAIN_SIZE)
+        candidates = candidates.clamp(min=-terrain_size, max=terrain_size)
 
         placed_locations, placed_radii = placed.stacked()
         radius = torch.full((batch, NUM_CANDIDATES), consts.TARGET_RADIUS, device=device, dtype=dtype)

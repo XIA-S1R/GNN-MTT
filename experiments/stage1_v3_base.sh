@@ -291,6 +291,7 @@ CRITIC_COST_HIDDEN_DIM="${CRITIC_COST_HIDDEN_DIM:-128}"
 LR_START="${LR_START:-2e-3}"
 LR_END="${LR_END:-4e-4}"
 LR_DECAY_ITERS="${LR_DECAY_ITERS:-$ITERS}"
+NUM_MINIBATCHES="${NUM_MINIBATCHES:-2}"
 CRITIC_LR_ARG=()
 if [[ -n "${CRITIC_LR:-}" ]]; then
   CRITIC_LR_ARG=(--critic-lr "$CRITIC_LR")
@@ -350,7 +351,7 @@ exec "$PYTHON_BIN" -u -m mate.algorithms.train \
   --scheduler-lr 2e-4 \
   --scheduler-weight-decay 1e-4 \
   --ppo-epochs 5 \
-  --num-minibatches 2 \
+  --num-minibatches "$NUM_MINIBATCHES" \
   --target-kl 0.06 \
   --boundary-overflow-cost 0.4 \
   --task-completion-bonus "$BONUS" \

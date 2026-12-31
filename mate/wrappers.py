@@ -46,13 +46,15 @@ class ObservationPipeline:
         dtype: torch.dtype = torch.float32,
         relative: bool = True,
         rescale: bool = True,
+        terrain_size: float = consts.TERRAIN_SIZE,
     ) -> None:
         self.relative = relative
         self.rescale = rescale
+        self.terrain_size = float(terrain_size)
 
         if team == 'camera':
             low, high = consts.camera_observation_bounds(
-                num_cameras, num_targets, num_obstacles, device, dtype
+                num_cameras, num_targets, num_obstacles, device, dtype, terrain_size=self.terrain_size
             )
             indices = consts.camera_observation_indices(num_cameras, num_targets, num_obstacles)
             blocks = (
@@ -62,7 +64,7 @@ class ObservationPipeline:
             )
         elif team == 'target':
             low, high = consts.target_observation_bounds(
-                num_cameras, num_targets, num_obstacles, device, dtype
+                num_cameras, num_targets, num_obstacles, device, dtype, terrain_size=self.terrain_size
             )
             indices = consts.target_observation_indices(num_cameras, num_targets, num_obstacles)
             blocks = (
@@ -131,8 +133,12 @@ class StatePipeline:
         device=None,
         dtype: torch.dtype = torch.float32,
         rescale: bool = True,
+        terrain_size: float = consts.TERRAIN_SIZE,
     ) -> None:
-        low, high = consts.state_bounds(num_cameras, num_targets, num_obstacles, device, dtype)
+        self.terrain_size = float(terrain_size)
+        low, high = consts.state_bounds(
+            num_cameras, num_targets, num_obstacles, device, dtype, terrain_size=self.terrain_size
+        )
         self.low, self.high = low, high
         self.rescale = rescale
         bounded_below = torch.isfinite(low)

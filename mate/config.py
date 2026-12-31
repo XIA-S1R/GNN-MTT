@@ -72,7 +72,12 @@ class MateConfig:
     obstacle_radius_range: Tuple[float, float]
     obstacle_transmittance: float
 
+    terrain_size: float = consts.TERRAIN_SIZE
     raw: Dict[str, Any] = field(repr=False, default_factory=dict)
+
+    @property
+    def terrain_width(self) -> float:
+        return 2.0 * self.terrain_size
 
     @property
     def num_cameras(self) -> int:
@@ -96,7 +101,7 @@ class MateConfig:
 
     @property
     def freight_scale(self) -> float:
-        return math.ceil(consts.TERRAIN_WIDTH / self.target_step_size)
+        return math.ceil(self.terrain_width / self.target_step_size)
 
 
 def _read_mapping(config_or_path: Union[Dict[str, Any], str, os.PathLike, None]) -> Dict[str, Any]:
@@ -163,13 +168,15 @@ def _fill_entity_defaults(subconfig: Dict[str, Any], defaults: Dict[str, float])
             raise ValueError(f'`{key}` must be a positive number. Got {subconfig[key]}.')
 
 
-def _default_checking_step(camera: Dict[str, Any], target: Dict[str, Any]) -> int:
+def _default_checking_step(
+    camera: Dict[str, Any], target: Dict[str, Any], terrain_size: float = consts.TERRAIN_SIZE
+) -> int:
     check_length = int(
         math.sqrt(camera['min_viewing_angle'] * camera['max_sight_range'] ** 2 / 180.0)
     )
     return int(
         min(
-            1.4 * consts.TERRAIN_SIZE // target['step_size'],
+            1.4 * float(terrain_size) // target['step_size'],
             2 * check_length // target['step_size'],
         )
     )
@@ -232,7 +239,16 @@ def load_config(
             f'`camera.safety_sense_range` must be non-negative. Got {safety_sense_range}.'
         )
 
-    checking_step = int(config.get('checking_step', 0) or _default_checking_step(camera, target))
+    terrain_size = float(config.get('terrain_size', consts.TERRAIN_SIZE))
+    if not (terrain_size > 0.0 and terrain_size > consts.WAREHOUSE_RADIUS):
+        raise ValueError(
+            f'`terrain_size` must exceed WAREHOUSE_RADIUS ({consts.WAREHOUSE_RADIUS}). '
+            f'Got {terrain_size}.'
+        )
+    checking_step = int(
+        config.get('checking_step', 0)
+        or _default_checking_step(camera, target, terrain_size=terrain_size)
+    )
     if checking_step <= 0:
         raise ValueError('`checking_step` must be a positive integer.')
 
@@ -273,6 +289,7 @@ def load_config(
         obstacle_boxes=_entity_boxes(obstacle),
         obstacle_radius_range=radius_range,
         obstacle_transmittance=min(max(0.0, float(obstacle.get('transmittance', 0.0))), 1.0),
+        terrain_size=terrain_size,
         raw=config,
     )
 

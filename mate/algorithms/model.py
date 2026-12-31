@@ -675,6 +675,7 @@ class EntityCentricEncoder(nn.Module):
         hidden_dim: int = 128,
         embed_dim: int = 64,
         num_heads: int = 4,
+        terrain_size: float = consts.TERRAIN_SIZE,
     ) -> None:
         super().__init__()
         self.num_cameras = int(num_cameras)
@@ -682,6 +683,8 @@ class EntityCentricEncoder(nn.Module):
         self.num_obstacles = int(num_obstacles)
         self.hidden_dim = int(hidden_dim)
         self.embed_dim = int(embed_dim)
+        self.terrain_size = float(terrain_size)
+        self.terrain_width = 2.0 * self.terrain_size
         self.observation_dim = consts.camera_observation_dim(
             self.num_cameras, self.num_targets, self.num_obstacles
         )
@@ -723,16 +726,20 @@ class EntityCentricEncoder(nn.Module):
 
     @staticmethod
     def _build_target_tokens(
-        target_raw_tokens: torch.Tensor, camera_private: torch.Tensor
+        target_raw_tokens: torch.Tensor,
+        camera_private: torch.Tensor,
+        terrain_size: float = consts.TERRAIN_SIZE,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        dx_phys = target_raw_tokens[..., 0] * consts.TERRAIN_WIDTH
-        dy_phys = target_raw_tokens[..., 1] * consts.TERRAIN_WIDTH
+        ts = float(terrain_size)
+        tw = 2.0 * ts
+        dx_phys = target_raw_tokens[..., 0] * tw
+        dy_phys = target_raw_tokens[..., 1] * tw
         dist_phys = (dx_phys.square() + dy_phys.square()).clamp_min(1e-12).sqrt()
         ux = dx_phys / dist_phys.clamp_min(1e-6)
         uy = dy_phys / dist_phys.clamp_min(1e-6)
 
-        dir_x = camera_private[:, 3:4] * consts.TERRAIN_WIDTH
-        dir_y = camera_private[:, 4:5] * consts.TERRAIN_WIDTH
+        dir_x = camera_private[:, 3:4] * tw
+        dir_y = camera_private[:, 4:5] * tw
         sight_range = (dir_x.square() + dir_y.square()).clamp_min(1e-12).sqrt()
         cam_ux = dir_x / sight_range.clamp_min(1e-6)
         cam_uy = dir_y / sight_range.clamp_min(1e-6)
@@ -753,10 +760,10 @@ class EntityCentricEncoder(nn.Module):
         active_prog = is_active_bool.to(target_raw_tokens.dtype) * prog
 
         # Recover normalized world coordinates from local obs only (zero target ID, zero extra info).
-        self_x_phys = camera_private[:, 0:1] * consts.TERRAIN_WIDTH
-        self_y_phys = camera_private[:, 1:2] * consts.TERRAIN_WIDTH
-        abs_x = ((self_x_phys + dx_phys) / consts.TERRAIN_SIZE).clamp(-1.0, 1.0)
-        abs_y = ((self_y_phys + dy_phys) / consts.TERRAIN_SIZE).clamp(-1.0, 1.0)
+        self_x_phys = camera_private[:, 0:1] * tw
+        self_y_phys = camera_private[:, 1:2] * tw
+        abs_x = ((self_x_phys + dx_phys) / ts).clamp(-1.0, 1.0)
+        abs_y = ((self_y_phys + dy_phys) / ts).clamp(-1.0, 1.0)
 
         geo = torch.stack(
             (ux, uy, dist_norm, range_margin, cos_err, sin_err, cone_edge, active_prog, abs_x, abs_y),
@@ -766,14 +773,19 @@ class EntityCentricEncoder(nn.Module):
 
     @staticmethod
     def _build_collision_tokens(
-        raw_geom: torch.Tensor, cam_r_phys: torch.Tensor, is_teammate_val: float
+        raw_geom: torch.Tensor,
+        cam_r_phys: torch.Tensor,
+        is_teammate_val: float,
+        terrain_size: float = consts.TERRAIN_SIZE,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Recover physical units before computing Euclidean gap: ObservationPipeline scales
         # (dx, dy) and radius under different ranges, and unscaled zero-padding maps to -1.
         # Obstacles and camera public states share identical bounds on their first 3 dims.
-        dx_phys = raw_geom[..., 0] * consts.TERRAIN_WIDTH
-        dy_phys = raw_geom[..., 1] * consts.TERRAIN_WIDTH
-        r_phys = (raw_geom[..., 2] + 1.0) * (0.5 * consts.TERRAIN_SIZE)
+        ts = float(terrain_size)
+        tw = 2.0 * ts
+        dx_phys = raw_geom[..., 0] * tw
+        dy_phys = raw_geom[..., 1] * tw
+        r_phys = (raw_geom[..., 2] + 1.0) * (0.5 * ts)
         dist_phys = (dx_phys.square() + dy_phys.square()).clamp_min(1e-12).sqrt()
         gap_phys = dist_phys - r_phys - cam_r_phys
         nx = dx_phys / dist_phys.clamp_min(1e-6)
@@ -813,7 +825,7 @@ class EntityCentricEncoder(nn.Module):
             target_raw = x[:, s2:s3].view(batch, self.num_targets, consts.TARGET_STATE_DIM_PUBLIC + 1)
             target_mask = target_raw[..., -1] > 0.5
             target_tokens, t_dist_norm, t_prog, t_is_active = self._build_target_tokens(
-                target_raw[..., :-1], camera_private
+                target_raw[..., :-1], camera_private, terrain_size=self.terrain_size
             )
             target_ctx = self.target_attn(self_emb, target_tokens, target_mask)
             active_mask = target_mask & t_is_active
@@ -843,19 +855,23 @@ class EntityCentricEncoder(nn.Module):
             teammate_mask = x.new_zeros(batch, 0, dtype=torch.bool)
         teammate_ctx = self.teammate_attn(self_emb, teammate_tokens, teammate_mask)
 
-        cam_r_phys = (camera_private[:, 2:3] + 1.0) * (0.5 * consts.TERRAIN_SIZE)
+        cam_r_phys = (camera_private[:, 2:3] + 1.0) * (0.5 * self.terrain_size)
         hazard_token_parts = []
         hazard_mask_parts = []
         hazard_gap_parts = []
         if self.num_obstacles > 0:
             obs_raw = x[:, s3:s4].view(batch, self.num_obstacles, consts.OBSTACLE_STATE_DIM + 1)
             obstacle_mask = obs_raw[..., -1] > 0.5
-            obs_tokens, obs_gap = self._build_collision_tokens(obs_raw[..., :3], cam_r_phys, 0.0)
+            obs_tokens, obs_gap = self._build_collision_tokens(
+                obs_raw[..., :3], cam_r_phys, 0.0, terrain_size=self.terrain_size
+            )
             hazard_token_parts.append(obs_tokens)
             hazard_mask_parts.append(obstacle_mask)
             hazard_gap_parts.append(obs_gap)
         if cam_raw is not None and self.num_cameras > 1:
-            tm_col_tokens, tm_gap = self._build_collision_tokens(cam_raw[..., :3], cam_r_phys, 1.0)
+            tm_col_tokens, tm_gap = self._build_collision_tokens(
+                cam_raw[..., :3], cam_r_phys, 1.0, terrain_size=self.terrain_size
+            )
             hazard_token_parts.append(tm_col_tokens)
             hazard_mask_parts.append(teammate_mask)
             hazard_gap_parts.append(tm_gap)
@@ -905,6 +921,7 @@ class CommunicationPolicy(nn.Module):
         use_comm_memory: bool = False,
         comm_x_norm_mode: str = 'soft_rms',
         scheduler_init_open_bias: Optional[float] = None,
+        terrain_size: float = consts.TERRAIN_SIZE,
     ):
         super().__init__()
         if observation_dim <= 0 or hidden_dim <= 0 or gat_dim <= 0 or action_dim <= 0:
@@ -926,6 +943,7 @@ class CommunicationPolicy(nn.Module):
         self.scheduler_init_open_bias = (
             None if scheduler_init_open_bias is None else float(scheduler_init_open_bias)
         )
+        self.terrain_size = float(terrain_size)
         self.state_dim = (2 * self.hidden_dim + 1) if self.use_comm_memory else self.hidden_dim
         if self.factorized_actions:
             levels = int(round(math.sqrt(self.action_dim)))
@@ -948,7 +966,7 @@ class CommunicationPolicy(nn.Module):
                     f'got {self.observation_dim}.'
                 )
             self.observation_encoder = EntityCentricEncoder(
-                *self.entity_layout, hidden_dim=hidden_dim
+                *self.entity_layout, hidden_dim=hidden_dim, terrain_size=self.terrain_size
             )
         else:
             self.observation_encoder = nn.Sequential(

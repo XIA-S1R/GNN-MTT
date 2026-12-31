@@ -2432,6 +2432,100 @@ class SplitHeadTests(unittest.TestCase):
             self.assertEqual(st_off['approx_kl_graph'], 0.0)
             self.assertTrue(torch.equal(pol_ppo.scheduler.edge_mlp[0].weight.detach(), s_before))
 
+    def test_iso_density_8v16_hard_terrain_scaling_and_encoder_physics(self) -> None:
+        torch.manual_seed(139)
+        cfg = load_config('MATE-8v16-18-mobile-hard.yaml', max_episode_steps=8)
+        self.assertEqual(cfg.terrain_size, 1400.0)
+        self.assertEqual(cfg.terrain_width, 2800.0)
+        self.assertEqual(cfg.num_cameras, 8)
+        self.assertEqual(cfg.num_targets, 16)
+        self.assertEqual(cfg.num_obstacles, 18)
+        self.assertEqual(cfg.camera_max_sight_range, 450.0)
+        self.assertEqual(cfg.camera_safety_sense_range, 180.0)
+
+        env = TorchMultiCamera(cfg, num_envs=8, device='cpu', seed=83, hide_obs_progress=True)
+        obs = env.reset()
+        state = env.state()
+        self.assertTrue(torch.isfinite(obs).all())
+        self.assertTrue(torch.isfinite(state).all())
+
+        # Warehouses at (+-1325, +-1325) with fixed WAREHOUSE_RADIUS=75.0.
+        wh = env.env.warehouses
+        self.assertTrue(torch.allclose(wh.abs(), torch.full_like(wh, 1325.0)))
+        # Spawns obey S8 boxes and zero obstacles fall back to radius=0.
+        self.assertLessEqual(float(env.env.camera_location.abs().max()), 450.0 + 1e-4)
+        self.assertLessEqual(float(env.env.target_location.abs().max()), 1100.0 + 1e-4)
+        self.assertGreater(float(env.env.obstacle_radius.min()), 24.0)
+
+        # Bounded coordinate slots remain inside [-1.05, 1.05] under ObservationPipeline/StatePipeline.
+        self.assertLessEqual(float(obs[..., 13:15].abs().max()), 1.05)  # self camera x, y
+        self.assertLessEqual(float(state[..., 13:15].abs().max()), 1.05)
+
+        # Verify EntityCentricEncoder recovers exact physical dist/gap with terrain_size=1400.0.
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        pol = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=32,
+            gat_dim=32,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+            comm_x_norm_mode='soft_rms',
+            scheduler_init_open_bias=0.8,
+            terrain_size=env.env.terrain_size,
+        )
+        # Force all teammates & targets visible in env 0 to verify physical unit recovery directly.
+        env.env.camera_target_view_mask.fill_(True)
+        env.env.camera_camera_view_mask.fill_(True)
+        cam_raw_vis, _ = env.env._observe(None)
+        obs_vis = env.observation_pipeline(cam_raw_vis)
+        s0, s1, s2, s3, s4, s5 = pol.observation_encoder._slices
+        flat_obs = obs_vis[0, :1]  # env 0, cam 0
+        cam_priv = flat_obs[:, s1:s2]
+        tgt_raw = flat_obs[:, s2:s3].view(1, 16, -1)
+        tgt_tok, t_dist_norm, _, _ = pol.observation_encoder._build_target_tokens(
+            tgt_raw[..., :-1], cam_priv, terrain_size=1400.0
+        )
+        ref_dist = torch.cdist(env.env.camera_location[0, :1], env.env.target_location[0]).squeeze(0)
+        self.assertTrue(torch.allclose(t_dist_norm[0] * 650.0, ref_dist.clamp_max(3.0 * 650.0), atol=1e-2))
+        self.assertTrue(torch.isfinite(tgt_tok).all())
+
+        # Collision gap recovery for teammate 1 from camera 0.
+        cam_pub = flat_obs[:, s4:s5].view(1, 8, -1)
+        cam_r_phys = (cam_priv[:, 2:3] + 1.0) * (0.5 * 1400.0)
+        _, tm_gap = pol.observation_encoder._build_collision_tokens(
+            cam_pub[..., :3], cam_r_phys, 1.0, terrain_size=1400.0
+        )
+        ref_tm_gap = (
+            torch.linalg.vector_norm(
+                env.env.camera_location[0, 1] - env.env.camera_location[0, 0]
+            )
+            - 2.0 * cfg.camera_radius
+        )
+        self.assertAlmostEqual(float(tm_gap[0, 1]), float(ref_tm_gap), places=2)
+
+        # End-to-end 8v16 Discrete-Graph PPO iteration (graph=(8,8), 56 edges).
+        env_small = TorchMultiCamera(cfg, num_envs=2, device='cpu', seed=89, hide_obs_progress=True)
+        pol.eval()
+        with torch.no_grad():
+            o = pol(env_small.reset(), deterministic=False)
+        self.assertEqual(tuple(o.graph.shape), (2, 8, 8))
+        self.assertEqual(tuple(o.log_prob_graph.shape), (2, 56))
+        trainer = PPOTrainer(
+            pol,
+            env_small,
+            learning_rate=7e-4,
+            scheduler_lr=2e-4,
+            graph_grad_mode='ppo',
+            ppo_epochs=2,
+            num_minibatches=2,
+        )
+        stats = trainer.train_iteration(4)
+        for k, v in stats.items():
+            self.assertTrue(torch.isfinite(torch.tensor(float(v))), f'Non-finite {k}={v}')
+
 
 if __name__ == '__main__':
     unittest.main()

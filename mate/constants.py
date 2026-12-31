@@ -58,10 +58,14 @@ _WAREHOUSE_SIGNS = ((+1.0, +1.0), (-1.0, +1.0), (+1.0, -1.0), (-1.0, -1.0))
 _INF = float('inf')
 
 
-def warehouses(device: torch.device = None, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+def warehouses(
+    device: torch.device = None,
+    dtype: torch.dtype = torch.float32,
+    terrain_size: float = TERRAIN_SIZE,
+) -> torch.Tensor:
 
     signs = torch.tensor(_WAREHOUSE_SIGNS, device=device, dtype=dtype)
-    return (TERRAIN_SIZE - WAREHOUSE_RADIUS) * signs
+    return (float(terrain_size) - WAREHOUSE_RADIUS) * signs
 
 
 def camera_observation_dim(num_cameras: int, num_targets: int, num_obstacles: int) -> int:
@@ -120,53 +124,63 @@ def target_observation_indices(
     return tuple(indices)
 
 
-def _preserved_bounds() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-    low = (0.0,) * 4 + (-2.0 * TERRAIN_SIZE,) * (2 * NUM_WAREHOUSES) + (0.0,)
-    high = (_INF,) * 4 + (+2.0 * TERRAIN_SIZE,) * (2 * NUM_WAREHOUSES) + (TERRAIN_SIZE,)
+def _preserved_bounds(terrain_size: float = TERRAIN_SIZE) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    ts = float(terrain_size)
+    low = (0.0,) * 4 + (-2.0 * ts,) * (2 * NUM_WAREHOUSES) + (0.0,)
+    high = (_INF,) * 4 + (+2.0 * ts,) * (2 * NUM_WAREHOUSES) + (ts,)
     return low, high
 
 
-def _camera_public_bounds() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-    low = (-TERRAIN_WIDTH, -TERRAIN_WIDTH, 0.0, -TERRAIN_WIDTH, -TERRAIN_WIDTH, 0.0)
+def _camera_public_bounds(terrain_size: float = TERRAIN_SIZE) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    ts = float(terrain_size)
+    tw = 2.0 * ts
+    low = (-tw, -tw, 0.0, -tw, -tw, 0.0)
     high = (
-        TERRAIN_WIDTH,
-        TERRAIN_WIDTH,
-        TERRAIN_SIZE,
-        TERRAIN_WIDTH,
-        TERRAIN_WIDTH,
+        tw,
+        tw,
+        ts,
+        tw,
+        tw,
         MAX_CAMERA_VIEWING_ANGLE,
     )
     return low, high
 
 
-def _camera_private_bounds() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-    pub_low, pub_high = _camera_public_bounds()
+def _camera_private_bounds(terrain_size: float = TERRAIN_SIZE) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    ts = float(terrain_size)
+    tw = 2.0 * ts
+    pub_low, pub_high = _camera_public_bounds(ts)
     low = pub_low + (0.0, 0.0, 0.0, 0.0)
     high = pub_high + (
-        TERRAIN_WIDTH,
+        tw,
         MAX_CAMERA_VIEWING_ANGLE,
         MAX_CAMERA_VIEWING_ANGLE,
-        TERRAIN_WIDTH,
+        tw,
     )
     return low, high
 
 
-def _target_public_bounds() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-    low = (-TERRAIN_WIDTH, -TERRAIN_WIDTH, 0.0, -1.0, -1.0, 0.0)
-    high = (TERRAIN_WIDTH, TERRAIN_WIDTH, TERRAIN_WIDTH, 1.0, 1.0, 1.0)
+def _target_public_bounds(terrain_size: float = TERRAIN_SIZE) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    tw = 2.0 * float(terrain_size)
+    low = (-tw, -tw, 0.0, -1.0, -1.0, 0.0)
+    high = (tw, tw, tw, 1.0, 1.0, 1.0)
     return low, high
 
 
-def _target_private_bounds() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-    pub_low, pub_high = _target_public_bounds()
+def _target_private_bounds(terrain_size: float = TERRAIN_SIZE) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    ts = float(terrain_size)
+    tw = 2.0 * ts
+    pub_low, pub_high = _target_public_bounds(ts)
     low = pub_low + (0.0, 1.0) + (0.0,) * NUM_WAREHOUSES + (-1.0,) * NUM_WAREHOUSES
-    high = pub_high + (TERRAIN_WIDTH, 2.0) + (_INF,) * NUM_WAREHOUSES + (1.0,) * NUM_WAREHOUSES
+    high = pub_high + (tw, 2.0) + (_INF,) * NUM_WAREHOUSES + (1.0,) * NUM_WAREHOUSES
     return low, high
 
 
-def _obstacle_bounds() -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-    low = (-TERRAIN_WIDTH, -TERRAIN_WIDTH, 0.0)
-    high = (TERRAIN_WIDTH, TERRAIN_WIDTH, TERRAIN_SIZE)
+def _obstacle_bounds(terrain_size: float = TERRAIN_SIZE) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
+    ts = float(terrain_size)
+    tw = 2.0 * ts
+    low = (-tw, -tw, 0.0)
+    high = (tw, tw, ts)
     return low, high
 
 
@@ -197,6 +211,7 @@ def state_bounds(
     num_obstacles: int,
     device: torch.device = None,
     dtype: torch.dtype = torch.float32,
+    terrain_size: float = TERRAIN_SIZE,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Physical bounds of ``state()``, laid out exactly like the concatenation in the env.
 
@@ -206,13 +221,14 @@ def state_bounds(
     ``shift_only`` branch of ``StatePipeline`` and are passed through unscaled.
     """
 
+    ts = float(terrain_size)
     parts_low: Tuple[float, ...] = ()
     parts_high: Tuple[float, ...] = ()
     for bounds, reps in (
-        (_preserved_bounds(), 1),
-        (_camera_private_bounds(), num_cameras),
-        (_target_private_bounds(), num_targets),
-        (_obstacle_bounds(), num_obstacles),
+        (_preserved_bounds(ts), 1),
+        (_camera_private_bounds(ts), num_cameras),
+        (_target_private_bounds(ts), num_targets),
+        (_obstacle_bounds(ts), num_obstacles),
     ):
         low, high = bounds
         parts_low += low * reps
@@ -229,20 +245,22 @@ def camera_observation_bounds(
     num_obstacles: int,
     device: torch.device = None,
     dtype: torch.dtype = torch.float32,
+    terrain_size: float = TERRAIN_SIZE,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
 
+    ts = float(terrain_size)
     parts_low: Tuple[float, ...] = ()
     parts_high: Tuple[float, ...] = ()
     for bounds, reps in (
-        (_preserved_bounds(), 1),
-        (_camera_private_bounds(), 1),
+        (_preserved_bounds(ts), 1),
+        (_camera_private_bounds(ts), 1),
     ):
         parts_low += bounds[0] * reps
         parts_high += bounds[1] * reps
     for bounds, reps in (
-        (_target_public_bounds(), num_targets),
-        (_obstacle_bounds(), num_obstacles),
-        (_camera_public_bounds(), num_cameras),
+        (_target_public_bounds(ts), num_targets),
+        (_obstacle_bounds(ts), num_obstacles),
+        (_camera_public_bounds(ts), num_cameras),
     ):
         low, high = _flagged(bounds, reps)
         parts_low += low
@@ -259,17 +277,19 @@ def target_observation_bounds(
     num_obstacles: int,
     device: torch.device = None,
     dtype: torch.dtype = torch.float32,
+    terrain_size: float = TERRAIN_SIZE,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
 
+    ts = float(terrain_size)
     parts_low: Tuple[float, ...] = ()
     parts_high: Tuple[float, ...] = ()
-    for bounds in (_preserved_bounds(), _target_private_bounds()):
+    for bounds in (_preserved_bounds(ts), _target_private_bounds(ts)):
         parts_low += bounds[0]
         parts_high += bounds[1]
     for bounds, reps in (
-        (_camera_public_bounds(), num_cameras),
-        (_obstacle_bounds(), num_obstacles),
-        (_target_public_bounds(), num_targets),
+        (_camera_public_bounds(ts), num_cameras),
+        (_obstacle_bounds(ts), num_obstacles),
+        (_target_public_bounds(ts), num_targets),
     ):
         low, high = _flagged(bounds, reps)
         parts_low += low
