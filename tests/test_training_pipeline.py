@@ -2270,6 +2270,168 @@ class SplitHeadTests(unittest.TestCase):
         self.assertTrue(pol.comm_mem_decay.grad is None or float(pol.comm_mem_decay.grad.abs().max()) == 0.0)
         self.assertTrue(pol.comm_mem_gate.weight.grad is None or float(pol.comm_mem_gate.weight.grad.abs().max()) == 0.0)
 
+    def test_v63_graph_grad_modes_st_epoch0_and_discrete_ppo(self) -> None:
+        torch.manual_seed(131)
+        config = load_config('MATE-4v8-9-mobile-hard.yaml', max_episode_steps=16)
+        env = TorchMultiCamera(config, num_envs=2, device='cpu', seed=79, hide_obs_progress=True)
+        layout = (env.num_cameras, env.env.num_targets, env.env.num_obstacles)
+        batch, agents, hdim = 2, env.num_cameras, 16
+        num_edges = agents * (agents - 1)
+
+        # (a) GraphScheduler fixed_graph, st_grad gating, and Categorical log_prob/entropy parity.
+        sched = GraphScheduler(node_features=16, hidden_features=32, edge_dim=5, init_open_bias=0.8)
+        gf = torch.randn(batch, agents, 16, requires_grad=True)
+        geo = torch.randn(batch, agents, agents, 5)
+        eye = torch.eye(agents, dtype=torch.bool)
+        fixed_g = (torch.rand(batch, agents, agents) > 0.5).float().masked_fill(eye.unsqueeze(0), 0.0)
+        noise = sched._sample_gumbel(torch.Size((batch, num_edges, 2)), gf)
+
+        g_st, _, _, lp_st, ent_st = sched(
+            gf, gumbel_noise=noise, edge_geo=geo, fixed_graph=fixed_g, st_grad=True, return_edge_dist=True
+        )
+        self.assertTrue(torch.equal(g_st, fixed_g))
+        ri, ci, _, _ = sched._off_diagonal_indices(agents, gf.device)
+        ef = torch.cat((gf[:, ri], gf[:, ci], geo[:, ri, ci]), dim=-1)
+        logits_ref = sched._clamp_logits(sched.edge_mlp(ef), sched.logit_clamp)
+        cat_ref = torch.distributions.Categorical(logits=logits_ref)
+        edge_idx = (fixed_g[:, ri, ci] > 0.5).long()
+        self.assertTrue(torch.allclose(lp_st, cat_ref.log_prob(edge_idx), atol=1e-6))
+        self.assertTrue(torch.allclose(ent_st, cat_ref.entropy(), atol=1e-6))
+
+        # Perturb edge_mlp weights: fixed_graph must still lock forward graph exactly.
+        with torch.no_grad():
+            sched.edge_mlp[-1].bias.copy_(torch.tensor([5.0, -5.0]))
+        g_locked, _, _, _, _ = sched(
+            gf.detach(), edge_geo=geo, fixed_graph=fixed_g, st_grad=False, return_edge_dist=True
+        )
+        self.assertTrue(torch.equal(g_locked, fixed_g))
+
+        # st_grad=False cuts gradient from graph output to edge_mlp while st_grad=True keeps it.
+        sched.zero_grad()
+        g_on, *_ = sched(
+            gf.detach(), gumbel_noise=noise, edge_geo=geo, fixed_graph=fixed_g, st_grad=True, return_edge_dist=True
+        )
+        (g_on * torch.randn_like(g_on)).sum().backward()
+        self.assertGreater(float(sched.edge_mlp[0].weight.grad.abs().sum()), 0.0)
+        sched.zero_grad()
+        g_off, *_ = sched(
+            gf.detach(), gumbel_noise=noise, edge_geo=geo, fixed_graph=fixed_g, st_grad=False, return_edge_dist=True
+        )
+        self.assertFalse(g_off.requires_grad)
+
+        # (b) Sequence path with detach_graph_input=True isolates log_prob_graph grads to scheduler+gat only.
+        pol = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=hdim,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+            comm_x_norm_mode='soft_rms',
+            scheduler_init_open_bias=0.8,
+        )
+        steps = 4
+        obs_seq = torch.randn(steps, batch, agents, env.observation_dim)
+        act_seq = torch.randint(0, 25, (steps, batch, agents, 2))
+        dones = torch.zeros(steps, batch, dtype=torch.bool)
+        dones[2, 0] = True
+        g_seq = (torch.rand(steps, batch, agents, agents) > 0.4).float().masked_fill(eye.view(1, 1, agents, agents), 0.0)
+
+        pol.zero_grad(set_to_none=True)
+        out_iso = pol.evaluate_actions_sequence(
+            obs_seq, act_seq, pol.initial_hidden(batch, agents),
+            dones=dones, fixed_graph=g_seq, graph_st_grad=False, detach_graph_input=True,
+        )
+        self.assertTrue(torch.equal(out_iso.graph, g_seq))
+        out_iso.log_prob_graph.sum().backward()
+        self.assertGreater(float(pol.scheduler.edge_mlp[0].weight.grad.abs().sum()), 0.0)
+        self.assertGreater(float(pol.gat.proj_value.weight.grad.abs().sum()), 0.0)
+        self.assertIsNone(pol.gru.weight_ih_l0.grad)
+        self.assertIsNone(pol.observation_encoder.self_mlp[1].weight.grad)
+
+        pol.zero_grad(set_to_none=True)
+        out_act = pol.evaluate_actions_sequence(
+            obs_seq, act_seq, pol.initial_hidden(batch, agents),
+            dones=dones, fixed_graph=g_seq, graph_st_grad=False, detach_graph_input=True,
+        )
+        out_act.log_prob_pan_zoom.sum().backward()
+        self.assertIsNone(pol.scheduler.edge_mlp[0].weight.grad)
+
+        # (c) st_epoch0 updates scheduler ONLY on epoch 0 (weights unchanged across epochs 1..2).
+        pol_e0 = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=hdim,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+            comm_x_norm_mode='soft_rms',
+            scheduler_init_open_bias=0.8,
+        )
+        for n, p in pol_e0.named_parameters():
+            if not (n.startswith('scheduler.') or n.startswith('policy_head.')):
+                p.requires_grad_(False)
+        trainer_e0 = PPOTrainer(
+            pol_e0, env, learning_rate=0.0, scheduler_lr=5e-3, scheduler_weight_decay=0.0,
+            graph_grad_mode='st_epoch0', ppo_epochs=3, num_minibatches=2,
+        )
+        snap_sched = []
+        orig_step = trainer_e0.optimizer.step
+
+        def spy_step(*args, **kwargs):
+            res = orig_step(*args, **kwargs)
+            snap_sched.append(pol_e0.scheduler.edge_mlp[0].weight.detach().clone())
+            return res
+
+        trainer_e0.optimizer.step = spy_step
+        w_init = pol_e0.scheduler.edge_mlp[0].weight.detach().clone()
+        stats_e0 = trainer_e0.train_iteration(8)
+        self.assertTrue(all(torch.isfinite(torch.tensor(float(v))) for v in stats_e0.values()))
+        self.assertEqual(len(snap_sched), 6)  # 3 epochs x 2 minibatches
+        self.assertGreater(float((snap_sched[1] - w_init).abs().max()), 0.0)
+        for later in snap_sched[2:]:
+            self.assertTrue(torch.equal(later, snap_sched[1]))
+
+        # (d) ppo mode logs finite graph metrics, updates scheduler+gat, and stays idle when frozen/zero.
+        pol_ppo = CommunicationPolicy(
+            env.observation_dim,
+            hidden_dim=hdim,
+            gat_dim=16,
+            action_dim=25,
+            entity_layout=layout,
+            use_edge_geo=True,
+            fusion_mode='rezero',
+            use_comm_memory=True,
+            comm_x_norm_mode='soft_rms',
+            scheduler_init_open_bias=0.8,
+        )
+        trainer_ppo = PPOTrainer(
+            pol_ppo, env, learning_rate=1e-3, scheduler_lr=5e-3, scheduler_weight_decay=0.0,
+            graph_grad_mode='ppo', ppo_epochs=3, num_minibatches=2,
+        )
+        s0_w = pol_ppo.scheduler.edge_mlp[0].weight.detach().clone()
+        g0_w = pol_ppo.gat.proj_value.weight.detach().clone()
+        stats_ppo = trainer_ppo.train_iteration(8)
+        for k in ('policy_loss_graph', 'approx_kl_graph', 'clip_fraction_graph', 'entropy_graph'):
+            self.assertIn(k, stats_ppo)
+            self.assertTrue(torch.isfinite(torch.tensor(float(stats_ppo[k]))))
+        self.assertGreater(float((pol_ppo.scheduler.edge_mlp[0].weight.detach() - s0_w).abs().max()), 0.0)
+        self.assertGreater(float((pol_ppo.gat.proj_value.weight.detach() - g0_w).abs().max()), 0.0)
+        self.assertGreater(float(stats_ppo['entropy_graph']), 0.0)
+
+        for flag in ('freeze_full_graph', 'force_zero_graph'):
+            pol_ppo.scheduler.freeze_full_graph = flag == 'freeze_full_graph'
+            pol_ppo.scheduler.force_zero_graph = flag == 'force_zero_graph'
+            s_before = pol_ppo.scheduler.edge_mlp[0].weight.detach().clone()
+            st_off = trainer_ppo.train_iteration(4)
+            self.assertEqual(st_off['policy_loss_graph'], 0.0)
+            self.assertEqual(st_off['approx_kl_graph'], 0.0)
+            self.assertTrue(torch.equal(pol_ppo.scheduler.edge_mlp[0].weight.detach(), s_before))
+
 
 if __name__ == '__main__':
     unittest.main()

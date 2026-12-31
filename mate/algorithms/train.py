@@ -336,6 +336,12 @@ def main() -> None:
         help='optional initial [0.0, b] bias on GraphScheduler.edge_mlp[-1] (e.g. 0.8 -> p0 ~ 0.69 on unfreeze)',
     )
     parser.add_argument(
+        '--graph-grad-mode',
+        choices=('st', 'st_epoch0', 'ppo'),
+        default='st',
+        help='graph scheduler gradient estimator: legacy ST, locked-graph Epoch-0 ST, or Discrete-Graph PPO',
+    )
+    parser.add_argument(
         '--num-minibatches',
         type=int,
         default=4,
@@ -801,6 +807,7 @@ def main() -> None:
         learning_rate=args.learning_rate,
         scheduler_lr=args.scheduler_lr,
         scheduler_weight_decay=args.scheduler_weight_decay,
+        graph_grad_mode=args.graph_grad_mode,
         num_minibatches=args.num_minibatches,
         ppo_epochs=args.ppo_epochs,
         entropy_coef=0.0,

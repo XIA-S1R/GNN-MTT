@@ -281,11 +281,16 @@ case "$PHASE" in
 esac
 
 OUTPUT_DIR="runs/${RUN_NAME}"
+if [[ -n "${RUN_NAME_OVERRIDE:-}" ]]; then
+  RUN_NAME="${RUN_NAME_OVERRIDE}"
+  OUTPUT_DIR="runs/${RUN_NAME}"
+fi
 HIDDEN_DIM="${HIDDEN_DIM:-256}"
 CRITIC_TASK_HIDDEN_DIM="${CRITIC_TASK_HIDDEN_DIM:-256}"
 CRITIC_COST_HIDDEN_DIM="${CRITIC_COST_HIDDEN_DIM:-128}"
 LR_START="${LR_START:-2e-3}"
 LR_END="${LR_END:-4e-4}"
+LR_DECAY_ITERS="${LR_DECAY_ITERS:-$ITERS}"
 CRITIC_LR_ARG=()
 if [[ -n "${CRITIC_LR:-}" ]]; then
   CRITIC_LR_ARG=(--critic-lr "$CRITIC_LR")
@@ -303,6 +308,8 @@ COMM_BUDGET="${COMM_BUDGET:-}"
 COMM_WARMUP_ITERS="${COMM_WARMUP_ITERS:-}"
 USE_COMM_MEMORY="${USE_COMM_MEMORY:-0}"
 SCHEDULER_INIT_OPEN_BIAS="${SCHEDULER_INIT_OPEN_BIAS:-}"
+GRAPH_GRAD_MODE="${GRAPH_GRAD_MODE:-st}"
+RESUME_CKPT="${RESUME_CKPT:-}"
 extra_graph_args=()
 if [[ -n "$FIXED_GRAPH_DENSITY" ]]; then
   extra_graph_args+=(--fixed-graph-density "$FIXED_GRAPH_DENSITY")
@@ -319,6 +326,10 @@ fi
 if [[ -n "$SCHEDULER_INIT_OPEN_BIAS" ]]; then
   extra_graph_args+=(--scheduler-init-open-bias "$SCHEDULER_INIT_OPEN_BIAS")
 fi
+extra_graph_args+=(--graph-grad-mode "$GRAPH_GRAD_MODE")
+if [[ -n "$RESUME_CKPT" ]]; then
+  extra_graph_args+=(--resume "$RESUME_CKPT")
+fi
 
 CONFIG="${CONFIG:-MATE-4v8-9-mobile.yaml}"
 exec "$PYTHON_BIN" -u -m mate.algorithms.train \
@@ -334,7 +345,7 @@ exec "$PYTHON_BIN" -u -m mate.algorithms.train \
   --critic-cost-hidden-dim "$CRITIC_COST_HIDDEN_DIM" \
   --learning-rate "$LR_START" \
   --lr-end "$LR_END" \
-  --lr-decay-iterations "$ITERS" \
+  --lr-decay-iterations "$LR_DECAY_ITERS" \
   --lr-schedule cosine \
   --scheduler-lr 2e-4 \
   --scheduler-weight-decay 1e-4 \

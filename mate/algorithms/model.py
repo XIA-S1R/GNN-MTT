@@ -126,6 +126,9 @@ class PolicyOutput:
     # value head. Kept as an optional field so old call sites that read ``output.value``
     # keep working (and get ``None``) rather than crashing.
     value: Optional[torch.Tensor] = None
+    # Per-edge sampling log-prob and entropy under the learned scheduler q_phi(g_ij | tau).
+    log_prob_graph: Optional[torch.Tensor] = None
+    entropy_graph: Optional[torch.Tensor] = None
 
 
 class FullGraphAttention(nn.Module):
@@ -252,7 +255,10 @@ class GraphScheduler(nn.Module):
         need_expected_grad: bool = True,
         agent_positions: Optional[torch.Tensor] = None,
         edge_geo: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        fixed_graph: Optional[torch.Tensor] = None,
+        st_grad: bool = True,
+        return_edge_dist: bool = False,
+    ):
         batch, agents, _ = graph_features.shape
         num_edges = max(agents * (agents - 1), 0)
         if self.freeze_full_graph:
@@ -266,6 +272,9 @@ class GraphScheduler(nn.Module):
             edge_prob_mean = (
                 graph_features.new_ones(batch) if agents > 1 else graph_features.new_zeros(batch)
             )
+            if return_edge_dist:
+                z = graph_features.new_zeros(batch, num_edges)
+                return graph, gumbel_noise, edge_prob_mean, z, z
             return graph, gumbel_noise, edge_prob_mean
         if self.force_zero_graph:
             graph = graph_features.new_zeros(batch, agents, agents)
@@ -279,6 +288,9 @@ class GraphScheduler(nn.Module):
                     )
                 gumbel_noise = gumbel_noise.to(device=graph_features.device, dtype=graph_features.dtype)
             edge_prob_mean = graph_features.new_zeros(batch)
+            if return_edge_dist:
+                z = graph_features.new_zeros(batch, num_edges)
+                return graph, gumbel_noise, edge_prob_mean, z, z
             return graph, gumbel_noise, edge_prob_mean
         if self.static_mode == 'knn':
             if agent_positions is None:
@@ -294,6 +306,9 @@ class GraphScheduler(nn.Module):
                     )
                 gumbel_noise = gumbel_noise.to(device=graph_features.device, dtype=graph_features.dtype)
             if agents <= 1:
+                if return_edge_dist:
+                    z = graph_features.new_zeros(batch, num_edges)
+                    return graph, gumbel_noise, graph_features.new_zeros(batch), z, z
                 return graph, gumbel_noise, graph_features.new_zeros(batch)
             k = max(0, min(agents - 1, int(round(float(self.static_density) * (agents - 1)))))
             if k > 0:
@@ -304,6 +319,9 @@ class GraphScheduler(nn.Module):
                 topk_idx = torch.topk(-dmat, k, dim=-1).indices
                 graph.scatter_(2, topk_idx, 1.0)
             density = float(k) / float(agents - 1)
+            if return_edge_dist:
+                z = graph_features.new_zeros(batch, num_edges)
+                return graph, gumbel_noise, graph_features.new_full((batch,), density), z, z
             return graph, gumbel_noise, graph_features.new_full((batch,), density)
         if self.static_mode == 'random':
             p = max(0.0, min(1.0, float(self.static_density)))
@@ -319,6 +337,15 @@ class GraphScheduler(nn.Module):
                     )
                 gumbel_noise = gumbel_noise.to(device=graph_features.device, dtype=graph_features.dtype)
             if agents <= 1 or p <= 0.0:
+                if return_edge_dist:
+                    z = graph_features.new_zeros(batch, num_edges)
+                    return (
+                        graph_features.new_zeros(batch, agents, agents),
+                        gumbel_noise,
+                        graph_features.new_zeros(batch),
+                        z,
+                        z,
+                    )
                 return (
                     graph_features.new_zeros(batch, agents, agents),
                     gumbel_noise,
@@ -336,6 +363,9 @@ class GraphScheduler(nn.Module):
                     batch, agents * agents, device=graph_features.device, dtype=graph_features.dtype
                 ).scatter(1, flat_idx.unsqueeze(0).expand(batch, -1), edge_on)
                 graph = graph.view(batch, agents, agents)
+            if return_edge_dist:
+                z = graph_features.new_zeros(batch, num_edges)
+                return graph, gumbel_noise, graph_features.new_full((batch,), p), z, z
             return graph, gumbel_noise, graph_features.new_full((batch,), p)
         if self.static_mode is not None:
             raise ValueError(f'Unsupported static_mode: {self.static_mode!r}.')
@@ -379,29 +409,74 @@ class GraphScheduler(nn.Module):
         else:
             edge_prob_mean = graph_features.new_zeros(batch)
 
-        if gumbel_noise is None:
-            gumbel_noise = self._sample_gumbel(logits.shape, logits)
-        else:
-            if tuple(gumbel_noise.shape) != tuple(logits.shape):
+        if fixed_graph is not None:
+            if tuple(fixed_graph.shape) != (batch, agents, agents):
                 raise ValueError(
-                    f'gumbel_noise must have shape {tuple(logits.shape)}, '
-                    f'got {tuple(gumbel_noise.shape)}.'
+                    f'fixed_graph must have shape {(batch, agents, agents)}, '
+                    f'got {tuple(fixed_graph.shape)}.'
                 )
-            gumbel_noise = gumbel_noise.to(device=logits.device, dtype=logits.dtype)
-
-        if deterministic:
-            sampled = F.one_hot(logits.argmax(dim=-1), num_classes=2).to(logits.dtype)
+            hard_edge = fixed_graph.to(device=logits.device, dtype=logits.dtype)[
+                :, row_idx, col_idx
+            ].detach()
+            if st_grad:
+                if gumbel_noise is None:
+                    gumbel_noise = self._sample_gumbel(logits.shape, logits)
+                else:
+                    if tuple(gumbel_noise.shape) != tuple(logits.shape):
+                        raise ValueError(
+                            f'gumbel_noise must have shape {tuple(logits.shape)}, '
+                            f'got {tuple(gumbel_noise.shape)}.'
+                        )
+                    gumbel_noise = gumbel_noise.to(device=logits.device, dtype=logits.dtype)
+                soft = torch.softmax((logits + gumbel_noise) / self.temperature, dim=-1)[..., 1]
+                sampled_edge = hard_edge - soft.detach() + soft
+            else:
+                if gumbel_noise is None:
+                    gumbel_noise = graph_features.new_zeros(batch, num_edges, 2)
+                else:
+                    if tuple(gumbel_noise.shape) != tuple(logits.shape):
+                        raise ValueError(
+                            f'gumbel_noise must have shape {tuple(logits.shape)}, '
+                            f'got {tuple(gumbel_noise.shape)}.'
+                        )
+                    gumbel_noise = gumbel_noise.to(device=logits.device, dtype=logits.dtype)
+                sampled_edge = hard_edge
         else:
-            soft = torch.softmax((logits + gumbel_noise) / self.temperature, dim=-1)
-            hard = F.one_hot(soft.argmax(dim=-1), num_classes=2).to(soft.dtype)
-            sampled = hard - soft.detach() + soft
+            if gumbel_noise is None:
+                gumbel_noise = self._sample_gumbel(logits.shape, logits)
+            else:
+                if tuple(gumbel_noise.shape) != tuple(logits.shape):
+                    raise ValueError(
+                        f'gumbel_noise must have shape {tuple(logits.shape)}, '
+                        f'got {tuple(gumbel_noise.shape)}.'
+                    )
+                gumbel_noise = gumbel_noise.to(device=logits.device, dtype=logits.dtype)
+
+            if deterministic:
+                sampled = F.one_hot(logits.argmax(dim=-1), num_classes=2).to(logits.dtype)
+            else:
+                soft = torch.softmax((logits + gumbel_noise) / self.temperature, dim=-1)
+                hard = F.one_hot(soft.argmax(dim=-1), num_classes=2).to(soft.dtype)
+                sampled = hard - soft.detach() + soft
+            sampled_edge = sampled[..., 1]
 
         graph = torch.zeros(
             batch, agents * agents, device=graph_features.device, dtype=graph_features.dtype
-        ).scatter(1, flat_idx.unsqueeze(0).expand(batch, -1), sampled[..., 1])
+        ).scatter(1, flat_idx.unsqueeze(0).expand(batch, -1), sampled_edge)
         graph = graph.view(batch, agents, agents)
         # No self-loop is added: ``g_ii = 0`` means agent i never sends a message to itself, so
         # the aggregated message is purely information from the other agents (G2ANet Eq. 9).
+        if return_edge_dist:
+            if agents > 1:
+                log_q = F.log_softmax(logits, dim=-1)
+                edge_idx = (sampled_edge.detach() > 0.5).long()
+                log_prob_graph = log_q.gather(-1, edge_idx.unsqueeze(-1)).squeeze(-1)
+                fmin = torch.finfo(logits.dtype).min
+                entropy_graph = -(log_q.exp() * log_q.clamp_min(fmin)).sum(dim=-1)
+            else:
+                log_prob_graph = graph_features.new_zeros(batch, 0)
+                entropy_graph = graph_features.new_zeros(batch, 0)
+            return graph, gumbel_noise, edge_prob_mean, log_prob_graph, entropy_graph
         return graph, gumbel_noise, edge_prob_mean
 
 
@@ -1033,6 +1108,9 @@ class CommunicationPolicy(nn.Module):
         *,
         gumbel_noise: Optional[torch.Tensor],
         deterministic_graph: bool,
+        fixed_graph: Optional[torch.Tensor] = None,
+        graph_st_grad: bool = True,
+        detach_graph_input: bool = False,
     ):
         observation = torch.as_tensor(observation, device=next(self.parameters()).device)
         if observation.ndim != 3 or observation.size(-1) != self.observation_dim:
@@ -1056,7 +1134,7 @@ class CommunicationPolicy(nn.Module):
             init_h.reshape(1, batch * agents, self.hidden_dim).contiguous(),
         )
         next_h = next_h.squeeze(0).view(batch, agents, self.hidden_dim)
-        graph_features = self.gat(next_h)
+        graph_features = self.gat(next_h.detach() if detach_graph_input else next_h)
         agent_positions = self._extract_agent_positions(observation)
         edge_geo = (
             self._compute_edge_geometry(
@@ -1065,12 +1143,15 @@ class CommunicationPolicy(nn.Module):
             if self.use_edge_geo
             else None
         )
-        graph, gumbel_noise, edge_prob_mean = self.scheduler(
+        graph, gumbel_noise, edge_prob_mean, log_prob_graph, entropy_graph = self.scheduler(
             graph_features,
             gumbel_noise=gumbel_noise,
             deterministic=deterministic_graph,
             agent_positions=agent_positions,
             edge_geo=edge_geo,
+            fixed_graph=fixed_graph,
+            st_grad=graph_st_grad,
+            return_edge_dist=True,
         )
         if self.use_comm_memory:
             message, attn_mass = self.message_aggregator(
@@ -1112,6 +1193,8 @@ class CommunicationPolicy(nn.Module):
             value,
             gumbel_noise,
             edge_prob_mean,
+            log_prob_graph,
+            entropy_graph,
         )
 
     @staticmethod
@@ -1207,6 +1290,9 @@ class CommunicationPolicy(nn.Module):
         reset_mask: Optional[torch.Tensor] = None,
         deterministic: bool = False,
         gumbel_noise: Optional[torch.Tensor] = None,
+        fixed_graph: Optional[torch.Tensor] = None,
+        graph_st_grad: bool = True,
+        detach_graph_input: bool = False,
     ) -> PolicyOutput:
         (
             next_state,
@@ -1218,12 +1304,17 @@ class CommunicationPolicy(nn.Module):
             value,
             gumbel_noise,
             edge_prob_mean,
+            log_prob_graph,
+            entropy_graph,
         ) = self._features(
             observation,
             hidden,
             reset_mask,
             gumbel_noise=gumbel_noise,
             deterministic_graph=deterministic,
+            fixed_graph=fixed_graph,
+            graph_st_grad=graph_st_grad,
+            detach_graph_input=detach_graph_input,
         )
         (
             action,
@@ -1256,6 +1347,8 @@ class CommunicationPolicy(nn.Module):
             gumbel_noise=gumbel_noise,
             logits=joint_logits,
             edge_prob_mean=edge_prob_mean,
+            log_prob_graph=log_prob_graph,
+            entropy_graph=entropy_graph,
         )
 
     def evaluate_actions(
@@ -1266,6 +1359,9 @@ class CommunicationPolicy(nn.Module):
         *,
         reset_mask: Optional[torch.Tensor] = None,
         gumbel_noise: Optional[torch.Tensor] = None,
+        fixed_graph: Optional[torch.Tensor] = None,
+        graph_st_grad: bool = True,
+        detach_graph_input: bool = False,
     ) -> PolicyOutput:
         (
             next_state,
@@ -1277,12 +1373,17 @@ class CommunicationPolicy(nn.Module):
             value,
             gumbel_noise,
             edge_prob_mean,
+            log_prob_graph,
+            entropy_graph,
         ) = self._features(
             observation,
             hidden,
             reset_mask,
             gumbel_noise=gumbel_noise,
             deterministic_graph=False,
+            fixed_graph=fixed_graph,
+            graph_st_grad=graph_st_grad,
+            detach_graph_input=detach_graph_input,
         )
         (
             actions,
@@ -1315,6 +1416,8 @@ class CommunicationPolicy(nn.Module):
             gumbel_noise=gumbel_noise,
             logits=joint_logits,
             edge_prob_mean=edge_prob_mean,
+            log_prob_graph=log_prob_graph,
+            entropy_graph=entropy_graph,
         )
 
     def evaluate_actions_sequence(
@@ -1326,6 +1429,9 @@ class CommunicationPolicy(nn.Module):
         dones: Optional[torch.Tensor] = None,
         gumbel_noise: Optional[torch.Tensor] = None,
         need_expected_grad: bool = True,
+        fixed_graph: Optional[torch.Tensor] = None,
+        graph_st_grad: bool = True,
+        detach_graph_input: bool = False,
     ) -> PolicyOutput:
         """Evaluate a full ``(steps, batch, agents, ...)`` rollout in batched form.
 
@@ -1391,7 +1497,18 @@ class CommunicationPolicy(nn.Module):
                 )
             flat_noise = gumbel_noise.reshape(flat_batch, agents * (agents - 1), 2)
 
-        graph_features = self.gat(flat_hidden)
+        flat_fixed_graph = None
+        if fixed_graph is not None:
+            fixed_graph = torch.as_tensor(fixed_graph, device=observations.device, dtype=observations.dtype)
+            expected_graph_shape = (steps, batch, agents, agents)
+            if tuple(fixed_graph.shape) != expected_graph_shape:
+                raise ValueError(
+                    f'fixed_graph must have shape {expected_graph_shape}, '
+                    f'got {tuple(fixed_graph.shape)}.'
+                )
+            flat_fixed_graph = fixed_graph.reshape(flat_batch, agents, agents)
+
+        graph_features = self.gat(flat_hidden.detach() if detach_graph_input else flat_hidden)
         agent_positions = self._extract_agent_positions(observations)
         flat_pos = (
             agent_positions.reshape(flat_batch, agents, 2)
@@ -1405,13 +1522,16 @@ class CommunicationPolicy(nn.Module):
             if self.use_edge_geo
             else None
         )
-        graph, flat_noise, edge_prob_mean = self.scheduler(
+        graph, flat_noise, edge_prob_mean, log_prob_graph, entropy_graph = self.scheduler(
             graph_features,
             gumbel_noise=flat_noise,
             deterministic=False,
             need_expected_grad=need_expected_grad,
             agent_positions=flat_pos,
             edge_geo=edge_geo,
+            fixed_graph=flat_fixed_graph,
+            st_grad=graph_st_grad,
+            return_edge_dist=True,
         )
         if self.use_comm_memory:
             message, attn_mass = self.message_aggregator(
@@ -1501,6 +1621,8 @@ class CommunicationPolicy(nn.Module):
             gumbel_noise=flat_noise.view(steps, batch, agents * (agents - 1), 2),
             logits=joint_logits.view(steps, batch, agents, 2, self.action_dim),
             edge_prob_mean=edge_prob_mean.view(steps, batch),
+            log_prob_graph=log_prob_graph.view(steps, batch, agents * max(agents - 1, 0)),
+            entropy_graph=entropy_graph.view(steps, batch, agents * max(agents - 1, 0)),
         )
 
 

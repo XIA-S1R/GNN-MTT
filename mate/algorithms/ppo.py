@@ -414,6 +414,9 @@ class RolloutBatch:
     # Global states for the centralised critic: [steps, batch, state_dim] plus s_T.
     states: Optional[torch.Tensor] = None
     next_state: Optional[torch.Tensor] = None
+    # Hard directed communication graphs & log q_phi(g | tau) from rollout collection.
+    graphs: Optional[torch.Tensor] = None
+    old_log_probs_graph: Optional[torch.Tensor] = None
 
 
 @dataclass
@@ -453,6 +456,8 @@ class RolloutBuffer:
     _edge_prob_mean: List[torch.Tensor] = field(default_factory=list)
     _mean_coverage_rates: List[torch.Tensor] = field(default_factory=list)
     _states: List[torch.Tensor] = field(default_factory=list)
+    _graphs: List[torch.Tensor] = field(default_factory=list)
+    _old_log_probs_graph: List[torch.Tensor] = field(default_factory=list)
     _next_observation: Optional[torch.Tensor] = None
     _next_state: Optional[torch.Tensor] = None
     _last_values: Optional[torch.Tensor] = None
@@ -494,6 +499,8 @@ class RolloutBuffer:
         agent_obstacle_collision: Optional[torch.Tensor] = None,
         agent_inter_uav_collision: Optional[torch.Tensor] = None,
         agent_collision: Optional[torch.Tensor] = None,
+        graph: Optional[torch.Tensor] = None,
+        old_log_prob_graph: Optional[torch.Tensor] = None,
     ) -> None:
         self._observations.append(observation.detach().clone())
         self._actions.append(action.detach().clone())
@@ -549,6 +556,10 @@ class RolloutBuffer:
         self._edge_prob_mean.append(edge_prob_mean.detach().clone())
         if state is not None:
             self._states.append(state.detach().clone())
+        if graph is not None:
+            self._graphs.append(graph.detach().clone())
+        if old_log_prob_graph is not None:
+            self._old_log_probs_graph.append(old_log_prob_graph.detach().clone())
 
     def finish(
         self,
@@ -775,6 +786,10 @@ class RolloutBuffer:
             reward_scale=reward_scale,
             states=torch.stack(self._states) if self._states else None,
             next_state=self._next_state,
+            graphs=torch.stack(self._graphs) if self._graphs else None,
+            old_log_probs_graph=(
+                torch.stack(self._old_log_probs_graph) if self._old_log_probs_graph else None
+            ),
         )
 
 
@@ -806,6 +821,7 @@ class PPOTrainer:
         comm_warmup_iterations: int = 0,
         scheduler_lr: Optional[float] = 2e-4,
         scheduler_weight_decay: float = 1e-4,
+        graph_grad_mode: str = 'st',
         num_minibatches: int = 1,
         critic: Optional[CentralizedCritic] = None,
         critic_lr: Optional[float] = None,
@@ -877,10 +893,15 @@ class PPOTrainer:
             raise ValueError('scheduler_lr must be nonnegative when set.')
         if scheduler_weight_decay < 0.0:
             raise ValueError('scheduler_weight_decay must be nonnegative.')
+        if graph_grad_mode not in ('st', 'st_epoch0', 'ppo'):
+            raise ValueError(
+                f"graph_grad_mode must be 'st', 'st_epoch0', or 'ppo'; got {graph_grad_mode!r}."
+            )
         if int(num_minibatches) <= 0:
             raise ValueError('num_minibatches must be positive.')
         self.scheduler_lr = None if scheduler_lr is None else float(scheduler_lr)
         self.scheduler_weight_decay = float(scheduler_weight_decay)
+        self.graph_grad_mode = graph_grad_mode
         self.num_minibatches = int(num_minibatches)
         scheduler = getattr(policy, 'scheduler', None)
         if scheduler is not None and self.scheduler_lr is not None:
@@ -955,9 +976,9 @@ class PPOTrainer:
             else None
         )
         seq_fn = getattr(self.policy, 'evaluate_actions_sequence', None)
-        self._actor_seq_accepts_expected_grad = (
-            seq_fn is not None and 'need_expected_grad' in inspect.signature(seq_fn).parameters
-        )
+        seq_params = inspect.signature(seq_fn).parameters if seq_fn is not None else {}
+        self._actor_seq_accepts_expected_grad = 'need_expected_grad' in seq_params
+        self._actor_seq_accepts_graph_opts = 'fixed_graph' in seq_params
 
     def _current_state(self, observation: torch.Tensor) -> Optional[torch.Tensor]:
         """Normalised global state, or ``None`` for environments without one."""
@@ -1216,6 +1237,8 @@ class PPOTrainer:
                     agent_obstacle_collision=agent_obstacle_collision,
                     agent_inter_uav_collision=agent_inter_uav_collision,
                     agent_collision=agent_collision,
+                    graph=getattr(output, 'graph', None),
+                    old_log_prob_graph=getattr(output, 'log_prob_graph', None),
                 )
                 observation = next_observation
                 hidden = output.next_hidden
@@ -1303,16 +1326,26 @@ class PPOTrainer:
         env_indices: Optional[torch.Tensor] = None,
         *,
         need_expected_grad: bool = True,
+        fixed_graph: Optional[torch.Tensor] = None,
+        graph_st_grad: bool = True,
+        detach_graph_input: bool = False,
     ):
         observations = self._slice_envs(rollout.observations, env_indices, 1)
         actions = self._slice_envs(rollout.actions, env_indices, 1)
         initial_hidden = self._slice_envs(rollout.initial_hidden, env_indices, 0)
         dones = self._slice_envs(rollout.dones, env_indices, 1)
         gumbel_noise = self._slice_envs(rollout.gumbel_noise, env_indices, 1)
+        mb_fixed_graph = (
+            self._slice_envs(fixed_graph, env_indices, 1) if fixed_graph is not None else None
+        )
         if hasattr(self.policy, 'evaluate_actions_sequence'):
             seq_kwargs = {'dones': dones, 'gumbel_noise': gumbel_noise}
             if self._actor_seq_accepts_expected_grad:
                 seq_kwargs['need_expected_grad'] = need_expected_grad
+            if self._actor_seq_accepts_graph_opts:
+                seq_kwargs['fixed_graph'] = mb_fixed_graph
+                seq_kwargs['graph_st_grad'] = graph_st_grad
+                seq_kwargs['detach_graph_input'] = detach_graph_input
             output = self.policy.evaluate_actions_sequence(
                 observations,
                 actions,
@@ -1326,6 +1359,8 @@ class PPOTrainer:
                 output.entropy_movement,
                 output.graph_density,
                 output.edge_prob_mean,
+                getattr(output, 'log_prob_graph', None),
+                getattr(output, 'entropy_graph', None),
             )
         hidden = initial_hidden
         previous_done = torch.zeros(
@@ -1333,14 +1368,22 @@ class PPOTrainer:
         )
         log_probs_pan_zoom, log_probs_movement = [], []
         entropies_pan_zoom, entropies_movement, densities = [], [], []
-        edge_probs = []
+        edge_probs, log_probs_graph, entropies_graph = [], [], []
+        has_graph_lp = True
         for timestep in range(observations.size(0)):
+            step_kwargs = {
+                'reset_mask': previous_done,
+                'gumbel_noise': gumbel_noise[timestep],
+            }
+            if mb_fixed_graph is not None:
+                step_kwargs['fixed_graph'] = mb_fixed_graph[timestep]
+                step_kwargs['graph_st_grad'] = graph_st_grad
+                step_kwargs['detach_graph_input'] = detach_graph_input
             output = self.policy.evaluate_actions(
                 observations[timestep],
                 actions[timestep],
                 hidden,
-                reset_mask=previous_done,
-                gumbel_noise=gumbel_noise[timestep],
+                **step_kwargs,
             )
             log_probs_pan_zoom.append(output.log_prob_pan_zoom)
             log_probs_movement.append(output.log_prob_movement)
@@ -1348,6 +1391,13 @@ class PPOTrainer:
             entropies_movement.append(output.entropy_movement)
             densities.append(output.graph_density)
             edge_probs.append(output.edge_prob_mean)
+            lpg = getattr(output, 'log_prob_graph', None)
+            eg = getattr(output, 'entropy_graph', None)
+            if lpg is None or eg is None:
+                has_graph_lp = False
+            else:
+                log_probs_graph.append(lpg)
+                entropies_graph.append(eg)
             hidden = output.next_hidden
             previous_done = dones[timestep].any(dim=-1)
         return (
@@ -1357,6 +1407,8 @@ class PPOTrainer:
             torch.stack(entropies_movement),
             torch.stack(densities),
             torch.stack(edge_probs),
+            torch.stack(log_probs_graph) if has_graph_lp and log_probs_graph else None,
+            torch.stack(entropies_graph) if has_graph_lp and entropies_graph else None,
         )
 
     def _evaluate_rollout(self, rollout: RolloutBatch):
@@ -1368,6 +1420,8 @@ class PPOTrainer:
             entropies_movement,
             densities,
             edge_probs,
+            _log_probs_graph,
+            _entropies_graph,
         ) = self._evaluate_actor(rollout)
         return (
             log_probs_pan_zoom,
@@ -1477,7 +1531,34 @@ class PPOTrainer:
             or getattr(scheduler, 'force_zero_graph', False)
         )
         need_expected_grad = self.comm_budget is not None and not scheduler_disabled
-        for _ in range(self.ppo_epochs):
+        agents = rollout.observations.size(2)
+        active_graph_ppo = (
+            self.graph_grad_mode == 'ppo'
+            and not scheduler_disabled
+            and rollout.graphs is not None
+            and rollout.old_log_probs_graph is not None
+            and agents > 1
+        )
+        graph_row_idx = None
+        if active_graph_ppo and scheduler is not None:
+            graph_row_idx, _, _, _ = scheduler._off_diagonal_indices(
+                agents, rollout.observations.device
+            )
+        graph_stopped = False
+        last_graph_tensors: Dict[str, torch.Tensor] = {}
+        for ppo_epoch in range(self.ppo_epochs):
+            if self.graph_grad_mode == 'st':
+                eval_fixed_graph = None
+                eval_graph_st_grad = True
+                eval_detach_graph_input = False
+            elif self.graph_grad_mode == 'st_epoch0':
+                eval_fixed_graph = rollout.graphs
+                eval_graph_st_grad = ppo_epoch == 0
+                eval_detach_graph_input = False
+            else:
+                eval_fixed_graph = rollout.graphs
+                eval_graph_st_grad = False
+                eval_detach_graph_input = True
             if effective_minibatches == 1:
                 chunks = (None,)
             else:
@@ -1486,6 +1567,7 @@ class PPOTrainer:
             epoch_kls: List[torch.Tensor] = []
             epoch_kls_cam: List[torch.Tensor] = []
             epoch_kls_mov: List[torch.Tensor] = []
+            epoch_kls_graph: List[torch.Tensor] = []
             for env_idx in chunks:
                 if not actor_stopped:
                     (
@@ -1495,8 +1577,15 @@ class PPOTrainer:
                         entropy_movement,
                         densities,
                         edge_probs,
+                        new_log_probs_graph,
+                        entropy_graph,
                     ) = self._evaluate_actor(
-                        rollout, env_idx, need_expected_grad=need_expected_grad
+                        rollout,
+                        env_idx,
+                        need_expected_grad=need_expected_grad,
+                        fixed_graph=eval_fixed_graph,
+                        graph_st_grad=eval_graph_st_grad,
+                        detach_graph_input=eval_detach_graph_input,
                     )
 
                     old_cam = self._slice_envs(rollout.old_log_probs_pan_zoom, env_idx, 1)
@@ -1527,12 +1616,38 @@ class PPOTrainer:
                     actor_loss = policy_loss - self.entropy_coef * entropy_mean
                     if comm_loss is not None:
                         actor_loss = actor_loss + comm_loss
+                    if (
+                        active_graph_ppo
+                        and not graph_stopped
+                        and new_log_probs_graph is not None
+                        and graph_row_idx is not None
+                    ):
+                        old_graph = self._slice_envs(rollout.old_log_probs_graph, env_idx, 1)
+                        mb_adv_graph = mb_adv_mov[:, :, graph_row_idx]
+                        policy_loss_graph, approx_kl_graph, clip_fraction_graph = (
+                            self._clipped_surrogate(new_log_probs_graph, old_graph, mb_adv_graph)
+                        )
+                        actor_loss = actor_loss + policy_loss_graph
+                        epoch_kls_graph.append(approx_kl_graph.detach())
+                        last_graph_tensors = {
+                            'policy_loss_graph': policy_loss_graph.detach(),
+                            'approx_kl_graph': approx_kl_graph.detach(),
+                            'clip_fraction_graph': clip_fraction_graph.detach(),
+                            'entropy_graph': (
+                                entropy_graph.detach().mean()
+                                if entropy_graph is not None
+                                else policy_loss_graph.detach().new_zeros(())
+                            ),
+                        }
                     self.optimizer.zero_grad(set_to_none=True)
-                    actor_loss.backward()
-                    grad_norm = torch.nn.utils.clip_grad_norm_(
-                        self.policy.parameters(), self.max_grad_norm
-                    )
-                    self.optimizer.step()
+                    if actor_loss.requires_grad:
+                        actor_loss.backward()
+                        grad_norm = torch.nn.utils.clip_grad_norm_(
+                            self.policy.parameters(), self.max_grad_norm
+                        )
+                        self.optimizer.step()
+                    else:
+                        grad_norm = actor_loss.new_zeros(())
 
                     approx_kl = approx_kl_cam + approx_kl_mov
                     epoch_kls.append(approx_kl.detach())
@@ -1585,6 +1700,11 @@ class PPOTrainer:
                         'critic_grad_norm': critic_grad_norm.detach(),
                     }
 
+            if active_graph_ppo and not graph_stopped and epoch_kls_graph:
+                epoch_kl_graph = torch.stack(epoch_kls_graph).mean()
+                last_graph_tensors['approx_kl_graph'] = epoch_kl_graph
+                if self.target_kl is not None and float(epoch_kl_graph) > self.target_kl:
+                    graph_stopped = True
             if not actor_stopped and epoch_kls:
                 epoch_kl = torch.stack(epoch_kls).mean()
                 last_actor_tensors['approx_kl'] = epoch_kl
@@ -1601,6 +1721,14 @@ class PPOTrainer:
         last_actor_stats['comm_loss'] = (
             float(last_comm_loss_tensor) if last_comm_loss_tensor is not None else 0.0
         )
+        if last_graph_tensors:
+            for key, val in last_graph_tensors.items():
+                last_actor_stats[key] = float(val)
+        else:
+            last_actor_stats['policy_loss_graph'] = 0.0
+            last_actor_stats['approx_kl_graph'] = 0.0
+            last_actor_stats['clip_fraction_graph'] = 0.0
+            last_actor_stats['entropy_graph'] = 0.0
         if last_critic_tensors:
             last_critic_stats = {key: float(val) for key, val in last_critic_tensors.items()}
         else:
